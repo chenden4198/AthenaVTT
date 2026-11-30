@@ -2,7 +2,7 @@ fard 2
 
 ## Legal & Attribution
 
-![Powered by Lancer](./assets/powered-by-lancer.png)
+![Powered by Lancer](.powered-by-lancer-02.svg)
 
 AthenaVTT is not an official Lancer product; it is a third party work, and is not affiliated with Massif Press. AthenaVTT is published via the Lancer Third Party License.
 
