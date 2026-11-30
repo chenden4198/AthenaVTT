@@ -1,0 +1,24 @@
+# OpenCode local config, commands, and notes
+.opencode/
+Documentation/MUSINGS.md
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node / Svelte
+node_modules/
+.svelte-kit/
+dist/
+build/
+
+# Local env & databases
+.env
+.env.*
+*.db
+*.sqlite
+*.sqlite3
