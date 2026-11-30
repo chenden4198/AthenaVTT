@@ -11,7 +11,7 @@
    - **Coding Agents** (e.g., Gemini Hydrogen, GLM 5.3): Start by reading **`Documentation/Handoffs/<N>.md`**, then read **only** the files listed in its `Context Manifest`. Do **not** scan the repo or read unrelated handoffs/specs unless blocked.
 4. **Human-Only Docs**:
    - `Documentation/ARCHITECTURE.md` and `Documentation/CHEATSHEET.md` are strictly for **human reading**. Agents must **never** read or edit them unless explicitly instructed by the user.
-   - `Documentation/MUSINGS.md` is a human scratchpad; never promote items from it into `TODO.md` without explicit permission (and remove promoted items from `MUSINGS.md` once approved).
+   - `Documentation/MUSINGS.md` is a gitignored per-user scratchpad; never read it or promote items from it into `TODO.md` without explicit permission (and remove promoted items from `MUSINGS.md` once approved).
 5. **Output & Tool-Call Discipline**:
    - **Terse output**: Report only changed `path` + 1-line summary, verification status, and blockers. No play-by-play narration, prompt restatement, or pasting full files/diffs in chat (cite `path:line`). Keep handoffs/specs as compact bullets/tables.
    - **Minimal tool calls**: Batch independent `read`/`grep`/`edit` calls in parallel. Use `grep` + line slices (`offset`/`limit`) on large files. Never re-read a file you just wrote/edited. Run targeted checks in a single command.
@@ -19,7 +19,7 @@
 
 ## 3. Codebase Standards
 6. **Idiomatic Data-Oriented Design (Python + TypeScript/Svelte)**:
-   - **Backend (Python)**: Use strict type annotations everywhere (`pyright`/`mypy` strict). Prefer pure functions operating on plain/immutable data (`@dataclass(frozen=True)`, Pydantic models, typed dicts). Zero enterprise OOP/DI wrapper classes or single-use `IFoo`/ABC interfaces.
+   - **Backend (Python)**: Use strict type annotations everywhere (`pyright`/`mypy` strict). Prefer pure functions operating on plain/immutable data (`@dataclass(frozen=True)`, Pydantic models, typed dicts). Use lightweight DI via explicit function parameters (e.g., `rng`, `registry`) and FastAPI `Depends` at server boundaries; avoid heavyweight DI containers, wrapper service classes, or single-use `IFoo`/ABC interfaces (`Protocol` only when 2+ real implementations exist).
    - **Frontend (TypeScript + Svelte)**: Use strict TypeScript (`strict: true`), functional modules, and thin Svelte components. Keep all Lancer rules and authoritative combat state on the Python backend—the frontend renders state and sends player/GM intents.
    - **Single Source of Truth**: Define Pydantic schemas **only** for genuine data and cross-system boundaries (WebSocket messages, REST payloads, persistence, `.lcp`/COMP/CON data). Once a contract/schema file is `[LIVE]`, it (and its generated TypeScript types) is the single source of truth—never duplicate its fields in Markdown docs.
 7. **Zero AI Bloat & Clean Source Tree**:

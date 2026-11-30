@@ -1,5 +1,6 @@
 # OpenCode local config, commands, and notes
 .opencode/
+Documentation/MUSINGS.md
 
 # Python
 __pycache__/
