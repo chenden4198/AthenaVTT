@@ -1,0 +1,148 @@
+:root {
+  --bg: #f4f3ee;
+  --panel: #ffffff;
+  --panel-hi: #f0f7f2;
+  --line: #dcd9cf;
+  --line-soft: #ebe8e0;
+  --text: #1b211d;
+  --dim: #63706a;
+  --accent: #0b7a3d;
+  --accent-dim: #9ec9ae;
+  --up: #0b7a3d;
+  --down: #b3261e;
+  --heat: #4f94cd;
+  --select: #00b8d4;
+}
+
+* {
+  box-sizing: border-box;
+  border-radius: 0 !important;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: 'Share Tech Mono', 'Courier New', monospace;
+  font-size: 16px;
+  -webkit-font-smoothing: antialiased;
+}
+
+body::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background: repeating-linear-gradient(
+    to bottom,
+    rgba(0, 0, 0, 0.015) 0px,
+    rgba(0, 0, 0, 0.015) 1px,
+    transparent 1px,
+    transparent 3px
+  );
+}
+
+#app {
+  position: relative;
+  z-index: 1;
+  min-height: 100vh;
+}
+
+/* Text that is drawn twice so it can change colour half way along, at the
+   edge of the coloured part of a bar. */
+.bar-wrap {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+}
+
+.bar-under,
+.bar-over {
+  display: inline;
+  white-space: nowrap;
+}
+
+/* The over copy has to be laid out exactly like the under copy, so it keeps
+   the full width of the box and is clipped at the fill edge instead. Sizing
+   it to `--visible` re-flows right-aligned text (the numbers) and lands it at
+   a different x from the copy underneath.
+
+   It also has to be truncated the same way, so `text-overflow: ellipsis`
+   rather than `clip`: with `clip` the copy underneath is cut a character
+   further along (the browser makes room for the ellipsis) and the dark
+   ellipsis and the white text land on top of each other. With the ellipsis
+   in both copies they sit exactly on top of each other, and the one on the
+   coloured part of the bar is the contrast colour. */
+.bar-over {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  clip-path: inset(0 calc(100% - var(--visible, 0px)) 0 0);
+  color: var(--on-fill);
+  pointer-events: none;
+}
+
+/* The 2025 marker: a pair of triangles pointing at the bar from the top and
+   the bottom, showing where the party stood in the last general election.
+   Each triangle is split at the fill edge the same way the text is, so the
+   part over the coloured part of the bar takes the contrast colour and the
+   rest keeps the text colour. */
+.marker {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 0;
+  z-index: 1;
+}
+
+.tri {
+  position: absolute;
+  left: -5px;
+  width: 10px;
+  height: 6px;
+  opacity: 0.85;
+  background: linear-gradient(
+    to right,
+    var(--on-fill) 0 var(--visible, 0px),
+    var(--text) var(--visible, 0px) 100%
+  );
+}
+
+.tri-top {
+  top: 0;
+  clip-path: polygon(0 0, 100% 0, 50% 100%);
+}
+
+.tri-bottom {
+  bottom: 0;
+  clip-path: polygon(50% 0, 100% 100%, 0 100%);
+}
+
+::selection {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+a {
+  color: var(--accent);
+}
+
+button {
+  font: inherit;
+}
+
+/* Shared panel header tag. */
+.label {
+  display: block;
+  padding: 6px 10px;
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  color: var(--dim);
+  border-bottom: 1px solid var(--line-soft);
+}
