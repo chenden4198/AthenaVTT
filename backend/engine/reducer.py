@@ -22,6 +22,7 @@ from backend.engine.intents import (
     RoundStartedEvent,
     SelectTurnIntent,
     StartCombatIntent,
+    StepResult,
     UseActionIntent,
 )
 from backend.engine.models import (
@@ -30,10 +31,8 @@ from backend.engine.models import (
     ChoiceFrame,
     CombatPhase,
     CombatState,
-    Faction,
     MoveFrame,
     ReactionWindowFrame,
-    StepResult,
     TriggerQueueFrame,
     TriggerTiming,
     TurnPhase,
@@ -200,11 +199,11 @@ def step(
                     raise EngineError(
                         f"Cannot start combat from phase {state.phase}"
                     )
-                next_state = init_round(state, 1, Faction.ALLIED)
+                next_state = init_round(state, 1)
                 events.append(CombatStartedEvent(combat_id=state.combat_id))
                 events.append(
                     RoundStartedEvent(
-                        round_number=1, starting_side=Faction.ALLIED
+                        round_number=1, starting_team=next_state.next_team
                     )
                 )
                 next_state = maybe_push_triggers(

@@ -4,10 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal
-
-if TYPE_CHECKING:
-    from backend.engine.intents import GameEvent, Intent
+from typing import Literal
 
 
 def freeze_map[K, V](data: Mapping[K, V] | None = None) -> Mapping[K, V]:
@@ -16,6 +13,7 @@ def freeze_map[K, V](data: Mapping[K, V] | None = None) -> Mapping[K, V]:
 
 
 type EntityId = str
+type TeamId = int
 type TurnId = str
 type ActionId = str
 type EffectId = str
@@ -26,14 +24,17 @@ type SystemId = str
 type PromptId = str
 
 
-class Faction(StrEnum):
-    ALLIED = "ALLIED"
-    HOSTILE = "HOSTILE"
-    NEUTRAL = "NEUTRAL"
-
-
 class EntityKind(StrEnum):
     CHARACTER = "CHARACTER"
+    OBJECT = "OBJECT"
+
+
+class EntitySubtype(StrEnum):
+    MECH = "MECH"
+    PILOT = "PILOT"
+    DRONE = "DRONE"
+    DEPLOYABLE = "DEPLOYABLE"
+    MINE = "MINE"
     OBJECT = "OBJECT"
 
 
@@ -76,6 +77,16 @@ class DamageType(StrEnum):
     BURN = "BURN"
     HEAT = "HEAT"
     VARIABLE = "VARIABLE"
+
+
+class MountType(StrEnum):
+    AUXILIARY = "AUXILIARY"
+    MAIN = "MAIN"
+    HEAVY = "HEAVY"
+    AUX_AUX = "AUX_AUX"
+    MAIN_AUX = "MAIN_AUX"
+    FLEXIBLE = "FLEXIBLE"
+    INTEGRATED = "INTEGRATED"
 
 
 class WeaponSize(StrEnum):
@@ -164,10 +175,15 @@ class Tag:
 
 
 @dataclass(frozen=True, slots=True)
+class DiceTerm:
+    count: int
+    sides: int
+
+
+@dataclass(frozen=True, slots=True)
 class DamageSpec:
     damage_type: DamageType
-    dice_count: int = 0
-    dice_sides: int = 6
+    dice: tuple[DiceTerm, ...] = ()
     flat: int = 0
 
 
@@ -180,7 +196,7 @@ class PatternSpec:
 @dataclass(frozen=True, slots=True)
 class MountSlot:
     mount_id: MountId
-    slot_type: str
+    slot_type: MountType
     weapon_ids: tuple[WeaponId, ...] = ()
     destroyed: bool = False
 
@@ -201,6 +217,7 @@ class WeaponProfile:
     destroyed: bool = False
     loaded: bool = True
     uses_remaining: int | None = None
+    handler_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,6 +229,7 @@ class SystemProfile:
     destroyed: bool = False
     uses_remaining: int | None = None
     granted_actions: tuple[ActionId, ...] = ()
+    stat_modifiers: tuple[StatModifier, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,9 +263,7 @@ class ActiveEffect:
     effect_id: EffectId
     name: str
     source_entity_id: EntityId | None = None
-    duration: Duration = field(
-        default_factory=lambda: Duration(DurationKind.UNTIL_CLEARED)
-    )
+    duration: Duration = Duration(DurationKind.UNTIL_CLEARED)
     stat_modifiers: tuple[StatModifier, ...] = ()
     add_flags: frozenset[str] = frozenset()
     remove_flags: frozenset[str] = frozenset()
@@ -257,47 +273,60 @@ class ActiveEffect:
 
 @dataclass(frozen=True, slots=True)
 class EntityStats:
-    size: int | float = 1
-    hp_max: int = 10
-    armor: int = 0
-    evasion: int = 8
-    edef: int = 8
-    speed: int = 4
-    sensor_range: int = 10
-    tech_attack: int = 0
-    save_target: int = 10
-    heat_cap: int = 6
-    structure_max: int = 4
-    stress_max: int = 4
-    repairs_max: int = 4
-    hull: int = 0
-    agility: int = 0
-    systems: int = 0
-    engineering: int = 0
-    grit: int = 0
+    size: int | float
+    hp_max: int
+    armor: int
+    evasion: int
+    edef: int
+    speed: int
+    sensor_range: int
+    tech_attack: int
+    save_target: int
+    heat_cap: int
+    structure_max: int
+    stress_max: int
+    repairs_max: int
+    hull: int
+    agility: int
+    systems: int
+    engineering: int
+    grit: int
 
 
 @dataclass(frozen=True, slots=True)
 class EntityResources:
-    hp: int = 10
+    hp: int
     overshield: int = 0
     heat: int = 0
     burn: int = 0
-    structure: int = 4
-    stress: int = 4
-    repairs: int = 4
+    structure: int = 0
+    stress: int = 0
+    repairs: int = 0
     overcharge_count: int = 0
-    core_power: int = 1
+    core_power: int = 0
+
+    @classmethod
+    def from_stats(
+        cls, stats: EntityStats, *, core_power: int = 0
+    ) -> EntityResources:
+        return cls(
+            hp=stats.hp_max,
+            structure=stats.structure_max,
+            stress=stats.stress_max,
+            repairs=stats.repairs_max,
+            core_power=core_power,
+        )
 
 
 @dataclass(frozen=True, slots=True)
 class CombatEntity:
     id: EntityId
     name: str
-    faction: Faction
+    team: TeamId | None
+    base_stats: EntityStats
+    resources: EntityResources
     kind: EntityKind = EntityKind.CHARACTER
-    base_stats: EntityStats = field(default_factory=EntityStats)
-    resources: EntityResources = field(default_factory=EntityResources)
+    subtype: EntitySubtype = EntitySubtype.MECH
     activations_per_round: int = 1
     position: tuple[int, int] | None = None
     destroyed: bool = False
@@ -313,6 +342,16 @@ class CombatEntity:
         default_factory=freeze_map
     )
     owner_id: EntityId | None = None
+
+
+def is_allied(a: CombatEntity, b: CombatEntity) -> bool:
+    """Return True if b is allied to a (characters never count as allied to themselves)."""
+    return a.id != b.id and a.team is not None and a.team == b.team
+
+
+def is_hostile(a: CombatEntity, b: CombatEntity) -> bool:
+    """Return True if a and b belong to different teams."""
+    return a.team is not None and b.team is not None and a.team != b.team
 
 
 @dataclass(frozen=True, slots=True)
@@ -338,10 +377,10 @@ class ActiveTurn:
 
 @dataclass(frozen=True, slots=True)
 class TurnBudget:
+    move_spaces: int
     quick_actions: int = 2
     full_actions: int = 1
     standard_moves: int = 1
-    move_spaces: int = 4
     overcharges_per_turn: int = 1
     reactions_per_turn: int = 1
     blocked_actions: frozenset[ActionId] = frozenset()
@@ -381,12 +420,17 @@ class PendingPrompt:
 
 
 @dataclass(frozen=True, slots=True)
-class DiceRollRecord:
-    label: str
-    count: int
+class DiceTermRoll:
     sides: int
     rolls: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DiceRollRecord:
+    label: str
+    terms: tuple[DiceTermRoll, ...]
     total: int
+    flat: int = 0
     overridden: bool = False
 
 
@@ -459,8 +503,8 @@ class CombatState:
     combat_id: str
     round_number: int = 0
     phase: CombatPhase = CombatPhase.INIT
-    next_side: Faction = Faction.ALLIED
-    last_turn_side: Faction | None = None
+    next_team: TeamId | None = None
+    last_turn_team: TeamId | None = None
     activations_remaining: Mapping[EntityId, int] = field(default_factory=freeze_map)
     active_turn: ActiveTurn | None = None
     entities: Mapping[EntityId, CombatEntity] = field(default_factory=freeze_map)
@@ -468,22 +512,3 @@ class CombatState:
     pending_prompt: PendingPrompt | None = None
     turn_counter: int = 0
     next_frame_seq: int = 1
-
-
-@dataclass(frozen=True, slots=True)
-class LogEntry:
-    seq: int
-    timestamp: str
-    intent: Intent | None
-    snapshot: CombatState
-    events: tuple[GameEvent, ...] = ()
-    dice_rolls: tuple[DiceRollRecord, ...] = ()
-    reverted_to_seq: int | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class StepResult:
-    state: CombatState
-    events: tuple[GameEvent, ...] = ()
-    dice_rolls: tuple[DiceRollRecord, ...] = ()
-    pending_prompt: PendingPrompt | None = None

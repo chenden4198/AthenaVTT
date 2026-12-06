@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Protocol
 
 from backend.engine.dice import DiceRoller
 from backend.engine.intents import EngineError, EngineOp
@@ -18,41 +17,12 @@ from backend.engine.models import (
     TriggerEntry,
     TriggerTiming,
     TurnBudget,
+    WeaponProfile,
 )
 
 
-class SpatialQuery(Protocol):
-    def distance(self, state: CombatState, a: EntityId, b: EntityId) -> int: ...
-
-    def is_adjacent(self, state: CombatState, a: EntityId, b: EntityId) -> bool: ...
-
-    def has_line_of_sight(
-        self, state: CombatState, a: EntityId, b: EntityId
-    ) -> bool: ...
-
-    def cover_level(
-        self, state: CombatState, attacker: EntityId, target: EntityId
-    ) -> int: ...
-
-    def in_threat(
-        self,
-        state: CombatState,
-        attacker: EntityId,
-        target: EntityId,
-        weapon_threat: int = 1,
-    ) -> bool: ...
-
-    def can_enter_space(
-        self, state: CombatState, entity_id: EntityId, pos: tuple[int, int]
-    ) -> bool: ...
-
-    def is_dangerous_terrain(
-        self, state: CombatState, entity_id: EntityId, pos: tuple[int, int]
-    ) -> bool: ...
-
-
-class NullSpatialQuery:
-    """Permissive default SpatialQuery for headless tests and standalone engine usage."""
+class SpatialQuery:
+    """Spatial query implementation (permissive stub until hex grid layer is wired)."""
 
     def distance(self, state: CombatState, a: EntityId, b: EntityId) -> int:
         ea = state.entities.get(a)
@@ -249,9 +219,50 @@ class HookRegistry:
         self.choice_callbacks[hook_id] = callback
 
 
+type WeaponHandler = Callable[
+    [
+        CombatState,
+        EntityId,
+        WeaponProfile,
+        tuple[EntityId, ...],
+        Mapping[str, object],
+        EngineContext,
+    ],
+    tuple[EngineOp, ...],
+]
+
+
+class WeaponRegistry:
+    """Maps weapon handler_ids to specific weapon simulation functions."""
+
+    def __init__(self, default_handler: WeaponHandler | None = None) -> None:
+        self._handlers: dict[str, WeaponHandler] = {}
+        self.default_handler: WeaponHandler | None = default_handler
+
+    def register(
+        self, handler_id: str, handler: WeaponHandler, *, overwrite: bool = False
+    ) -> None:
+        if handler_id in self._handlers and not overwrite:
+            raise ValueError(
+                f"Weapon handler '{handler_id}' is already registered"
+            )
+        self._handlers[handler_id] = handler
+
+    def get(self, handler_id: str) -> WeaponHandler | None:
+        return self._handlers.get(handler_id)
+
+    def resolve(self, weapon: WeaponProfile) -> WeaponHandler | None:
+        if weapon.handler_id is not None:
+            handler = self._handlers.get(weapon.handler_id)
+            if handler is not None:
+                return handler
+        return self.default_handler
+
+
 @dataclass(frozen=True, slots=True)
 class EngineContext:
     rng: DiceRoller = field(default_factory=DiceRoller)
-    spatial: SpatialQuery = field(default_factory=NullSpatialQuery)
+    spatial: SpatialQuery = field(default_factory=SpatialQuery)
     actions: ActionRegistry = field(default_factory=ActionRegistry)
+    weapons: WeaponRegistry = field(default_factory=WeaponRegistry)
     hooks: HookRegistry = field(default_factory=HookRegistry)

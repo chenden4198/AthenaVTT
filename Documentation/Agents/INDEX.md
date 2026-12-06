@@ -17,8 +17,8 @@ Single entry point for agents. Keep entries concise; link to `[LIVE]` schema/con
 | Frontend | `frontend/` | `[PLANNED]` | Svelte HUD + 2D tactical canvas + generated TS contracts |
 
 ## Contracts & Schemas (`[LIVE]` = Source of Truth)
-- `backend/engine/models.py` — `[LIVE]` Immutable core engine state, entity, turn, equipment profiles, effects, frames, prompts, roll/log records.
-- `backend/engine/intents.py` — `[LIVE]` Typed `Intent`, `GameEvent`, `EngineOp` unions, and `EngineError`.
+- `backend/engine/models.py` — `[LIVE]` Immutable core engine state, entity, turn, equipment profiles, effects, frames, prompts, roll records.
+- `backend/engine/intents.py` — `[LIVE]` Typed `Intent`, `GameEvent`, `EngineOp` unions, `LogEntry`, `StepResult`, and `EngineError`.
 
 ## Specs (`Documentation/Agents/specs/`)
 - `Documentation/Agents/specs/engine.md` — Core backend engine contracts, turn FSM, resolution stack, event ordering, and timeline spec.

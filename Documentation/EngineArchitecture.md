@@ -57,15 +57,15 @@ Think of the 11 runtime modules in four layers:
 
 | Layer | Module | What it owns |
 | --- | --- | --- |
-| **Data & Contracts** | `models.py` | Immutable `CombatState`, `CombatEntity`, `ActiveTurn`, `TurnBudget`/`TurnSpent`, `ActiveEffect`, `ResolutionFrame`s, `PendingPrompt`, `LogEntry`, `StepResult`. |
-| | `intents.py` | Everything crossing the engine boundary: `Intent` union (inputs), `GameEvent` union (outputs), `EngineOp` union (internal state patches), and `EngineError`. |
-| **Dependencies & Derivation** | `registry.py` | `EngineContext` (the explicit DI bundle), `ActionRegistry`, `HookRegistry`, and the `SpatialQuery` protocol (`NullSpatialQuery` for standalone use). |
-| | `dice.py` | Seeded `DiceRoller` (`NdS`) with GM/physical-dice `roll_overrides` and per-step roll recording. |
+| **Data & Contracts** | `models.py` | Immutable `CombatState`, `CombatEntity`, `EntityKind`/`EntitySubtype`, `ActiveTurn`, `TurnBudget`/`TurnSpent`, `ActiveEffect`, `ResolutionFrame`s, `PendingPrompt`, `DiceRollRecord`. |
+| | `intents.py` | Everything crossing the engine boundary: `Intent` union (inputs), `GameEvent` union (outputs), `EngineOp` union (internal state patches), `LogEntry`, `StepResult`, and `EngineError`. |
+| **Dependencies & Derivation** | `registry.py` | `EngineContext` (the explicit DI bundle), `ActionRegistry`, `WeaponRegistry`, `HookRegistry`, and `SpatialQuery`. |
+| | `dice.py` | Seeded `DiceRoller` (`NdS` + heterogeneous `DiceTerm` rolls) with GM/physical-dice `roll_overrides` and per-step roll recording. |
 | | `derive.py` | Pure read-only calculators: `derive_flags`, `derive_stats`, `derive_turn_budget`, `derive_legal_actions`. |
 | **Execution Core** | `ops.py` | Low-level state helpers (`alloc_seq`, `push_frame`, `pop_frame`, `debit_turn_spent`, `apply_ops`). |
-| | `scheduler.py` | Round/turn orchestration: popcorn alternating sides, multi-activation (Elites/Ultras), `begin_turn`, `finish_turn_and_advance`. |
+| | `scheduler.py` | Round/turn orchestration: popcorn alternating multi-team turns, multi-activation (Elites/Ultras), `begin_turn`, `finish_turn_and_advance`. |
 | | `stack.py` | The Resolution Stack driver (`drain_stack`, trigger queues, smart-only reaction windows, step-by-step movement, action execution). |
-| | `gm.py` | `handle_gm_override` — applies manual GM escape-hatch overrides (`set_resource`, `add_effect`, `remove_effect`, `set_activations`, `set_next_side`, `force_end_turn`, `custom_note`). |
+| | `gm.py` | `handle_gm_override` — applies manual GM escape-hatch overrides (`set_resource`, `add_effect`, `remove_effect`, `set_activations`, `set_next_team`, `force_end_turn`, `custom_note`). |
 | **Entry Points** | `reducer.py` | `step(state, intent, ctx)` — top-level FSM router + `_handle_respond_prompt`. |
 | | `timeline.py` | `CombatTimeline` — append-only combat log wrapping `step()` + O(1) `GMRewindIntent`. |
 
@@ -75,23 +75,24 @@ Think of the 11 runtime modules in four layers:
 
 ### 3.1 `CombatState` & Unified `CombatEntity`
 - **`CombatState`** holds everything needed to resume combat at any instant:
-  - `phase`: `SETUP` → `COMBAT` → `ENDED`
-  - `round_number`, `next_side`, `last_turn_side`, `activations_remaining` (per entity)
+  - `phase`: `INIT` → `AWAITING_TURN` / `IN_TURN` / `ROUND_END` → `ENDED`
+  - `round_number`, `next_team`, `last_turn_team`, `activations_remaining` (per entity)
   - `active_turn`: `ActiveTurn | None`
   - `entities`: `Mapping[EntityId, CombatEntity]`
   - `resolution_stack`: `tuple[ResolutionFrame, ...]`
   - `pending_prompt`: `PendingPrompt | None`
-  - `seq_counter`: monotonic ID allocator for deterministic prompt/frame/effect IDs
-- **Unified `CombatEntity`**: PC Mechs, Pilots, NPCs, Drones, Deployables, Mines, and Wreckage all share the **same** `CombatEntity` dataclass (no class hierarchy). Differences are expressed through `EntityKind`, `base_stats`, `resources`, `mounts`/`systems`, `granted_actions`, `flags`, and `active_effects`.
+  - `turn_counter`, `next_frame_seq`: monotonic ID allocators for deterministic turn/prompt/frame IDs
+- **Unified `CombatEntity`**: PC Mechs, Pilots, NPCs, Drones, Deployables, Mines, and Wreckage all share the **same** `CombatEntity` dataclass (no class hierarchy). Differences are expressed through `EntityKind` (`CHARACTER`/`OBJECT`), `EntitySubtype` (`MECH`/`PILOT`/`DRONE`/`DEPLOYABLE`/`MINE`/`OBJECT`), numeric `team: TeamId | None`, explicit `base_stats` & `resources`, `mounts`/`weapons`/`systems`, `granted_actions`, `flags`, and `active_effects`.
 - **Two reaction counters per entity**:
   - `reactions_used_this_turn`: resets every time *any* turn starts (enforces Lancer's 1 reaction per turn default).
   - `reaction_uses_since_last_turn`: resets only when *this entity's* next turn starts (enforces 1/round per specific reaction like Overwatch/Brace).
 
 ### 3.2 Turn & Round Lifecycle (`scheduler.py`)
-1. **Popcorn Alternating Turns**:
-   - Round 1 starts with `ALLIED` (`Faction.ALLIED`).
-   - When a side finishes a turn, `next_side` flips to the other side—unless that side has 0 activations remaining, in which case the remaining side finishes the round.
-   - When both sides hit 0 activations, `ON_ROUND_END` triggers, the round increments, activations reset (`activations_per_round`, supporting Elites/Ultras with 2+), and the opposite of `last_turn_side` opens the next round.
+1. **Popcorn Alternating Multi-Team Turns**:
+   - Round 1 starts with the lowest active team ID (e.g., Team `1`).
+   - When a team finishes a turn, `next_team` advances cyclically through active teams with remaining activations (`1 → 2 → ... → 1`), skipping teams with 0 activations left.
+   - When all teams hit 0 activations, `ON_ROUND_END` triggers, the round increments, activations reset (`activations_per_round`, supporting Elites/Ultras with 2+), and the next team after `last_turn_team` opens the next round.
+   - Non-`CHARACTER` entities (`DEPLOYABLE`, `MINE`, `OBJECT`) cannot take turns, and `DRONE` entities do not receive standalone activations (they act on their owner's turn).
 2. **Shared Turns**:
    - `ActiveTurn.actor_ids` is a `tuple[EntityId, ...]` (usually length 1, or multiple for Pilot+AI / Owner+Drone), with independent `spent_by_actor` tracking for each actor.
 3. **Protocols & Ordnance**:
@@ -128,24 +129,25 @@ The stack is LIFO (last-in, first-out). `drain_stack()` loops on `state.resoluti
 ### 3.4 Derivation Pipelines (`derive.py`)
 Stats, flags, turn budgets, and legal actions are **never cached** as mutable fields—they are computed on demand from `CombatState` + `HookRegistry`:
 - **`derive_flags`**: starts from `entity.flags` → applies `active_effects` (`add_flags` / `remove_flags`) → runs `flag_modifiers` hooks.
-- **`derive_stats`**: starts from `entity.base_stats` → folds `active_effects.stat_modifiers` + `stat_modifiers` hooks in strict stage order:
+- **`derive_stats`**: starts from `entity.base_stats` → folds non-destroyed `systems.stat_modifiers` + `active_effects.stat_modifiers` + `stat_modifiers` hooks in strict stage order:
   `ADD` → `MULTIPLY` (rounding up, except `size`) → `CAP` → `OVERRIDE` (highest `priority` wins) → Armor hard-capped to `0..4`.
 - **`derive_turn_budget`**: starts from RAW defaults (`2 quick / 1 full / 1 move of speed spaces / 1 overcharge / 1 reaction`) → runs `budget_modifiers` hooks (e.g., Stunned, Slowed, Jammed).
 - **`derive_legal_actions`**: filters `entity.granted_actions` against `TurnBudget`, `TurnSpent` (including duplicate-action guard and `has_acted_or_moved` for Protocols/Ordnance), `ActionDefinition.legality_predicate`, and `action_filters` hooks.
 
 ### 3.5 Pluggability: `EngineContext` & `EngineOp`
 `step()` takes an `EngineContext`:
-- `actions: ActionRegistry` — maps `action_id` → `ActionDefinition` (handler, cost, legality predicate, reaction timing/predicate) + `ChoiceCallback`s.
-- `hooks: HookRegistry` — stores registered `flag_modifiers`, `stat_modifiers`, `budget_modifiers`, `action_filters`, `turn_start`/`turn_end` hooks, and `TriggerHook`s indexed by `TriggerTiming`.
-- `spatial: SpatialQuery` — read-only geometry queries (`distance`, `is_adjacent`, `has_line_of_sight`, `cover_level`, `in_threat`, `can_enter_space`, `is_dangerous_terrain`). Phase 1 uses `NullSpatialQuery` so the engine runs standalone without the grid layer.
-- `dice: DiceRoller` — seeded RNG that records every roll and applies optional `roll_overrides` from intents.
+- `actions: ActionRegistry` — maps `action_id` → `ActionDefinition` (handler, cost, legality predicate, reaction timing/predicate).
+- `weapons: WeaponRegistry` — maps `WeaponProfile.handler_id` → weapon simulation `WeaponHandler` (with fallback to `default_handler`).
+- `hooks: HookRegistry` — stores registered `flag_modifiers`, `stat_modifiers`, `budget_modifiers`, `action_filters`, `choice_callbacks`, `select_next_turn`, and `TriggerHook`s indexed by `TriggerTiming`.
+- `spatial: SpatialQuery` — concrete hex-grid query class (`distance`, `is_adjacent`, `has_line_of_sight`, `cover_level`, `in_threat`, `can_enter_space`, `is_dangerous_terrain`), permissive stub in Phase 1 until the hex grid layer is wired.
+- `rng: DiceRoller` — seeded RNG that records every roll (including heterogeneous `DiceTerm` rolls) and applies optional `roll_overrides` from intents.
 
 Action handlers and trigger hooks never touch `CombatState` directly; they return a tuple of **`EngineOp`** instructions (e.g., `AddEffectOp`, `RemoveEffectOp`, `PatchResourcesOp`, `PatchEntityFlagsOp`, `SetEntityPositionOp`, `PushTriggerOp`, `PushChoiceOp`, `EmitEventOp`), which `ops.apply_ops()` applies uniformly.
 
 ### 3.6 Timeline & GM Escape Hatches (`timeline.py`, `gm.py`)
 - **`CombatTimeline`** is an append-only list of `LogEntry` records. Every entry stores the `intent`, the resulting `CombatState` snapshot, emitted `events`, and `dice_rolls`.
 - **`GMRewindIntent(target_seq)`** does **not** delete history—it appends a *new* `LogEntry` whose `snapshot` is copied from `entries[target_seq]` and sets `reverted_to_seq = target_seq`. That gives O(1) rewind while preserving a complete chronological audit trail.
-- **`GMOverrideIntent`** lets the GM directly patch resources, add/remove effects, tweak activations, flip `next_side`, force-end a turn, or log a custom note—all flowing through the same immutable timeline.
+- **`GMOverrideIntent`** lets the GM directly patch resources, add/remove effects, tweak activations, set `next_team`, force-end a turn, or log a custom note—all flowing through the same immutable timeline.
 
 ---
 
@@ -156,4 +158,3 @@ Action handlers and trigger hooks never touch `CombatState` directly; they retur
 | **LIVE (Phase 1)** | `backend/engine/` core (11 modules) | Immutable state, turn/round scheduler, resolution stack, triggers & reaction windows, derivation pipelines, dice roller + overrides, GM overrides, append-only timeline with rewind. |
 | **PLANNED (Phase 2)** | `backend/engine/effects.py`, `harm.py`, `dice.py` Lancer math | Core 15 statuses/conditions + duration ticking, damage/burn/heat/overshield/structure/overheat/meltdown pipelines, Accuracy/Difficulty, Crit, Overkill, Reliable. |
 | **PLANNED (Phase 3)** | `backend/engine/actions.py` | Standard Section 3 Mech, Pilot, and NPC actions registered in `ActionRegistry`. |
-| **PLANNED (Other Layers)** | `backend/grid/`, `backend/content/`, `backend/server/`, `frontend/` | Real hex/square `SpatialQuery` implementation, `.lcp`/pilot JSON loader & content hooks, FastAPI/WebSocket/SQLite server, Svelte + 2D Canvas frontend. |

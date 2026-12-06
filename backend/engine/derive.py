@@ -40,6 +40,13 @@ def derive_stats(
     entity = require_entity(state, entity_id)
 
     mods_by_stat: dict[str, list[StatModifier]] = {}
+    for system in entity.systems:
+        if system.destroyed:
+            continue
+        for mod in system.stat_modifiers:
+            if mod.stat in _STAT_FIELDS:
+                mods_by_stat.setdefault(mod.stat, []).append(mod)
+
     for effect in entity.active_effects:
         for mod in effect.stat_modifiers:
             if mod.stat in _STAT_FIELDS:
@@ -166,7 +173,6 @@ def derive_legal_actions(
         defn = ctx.actions.get(grant.action_id)
         allow_dup = (defn is not None and defn.allow_duplicate) or grant.cost in (
             ActionCost.FREE,
-            ActionCost.REACTION,
             ActionCost.OVERCHARGE,
         )
         if not allow_dup and grant.action_id in spent.actions_used:

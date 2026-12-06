@@ -16,7 +16,7 @@ from backend.engine.intents import (
     PatchResourcesOp,
     PushFrameOp,
     RemoveEffectOp,
-    SetNextSideOp,
+    SetNextTeamOp,
     TransformStateOp,
     UpdateActivationsOp,
 )
@@ -234,8 +234,8 @@ def apply_ops(
                 elif op.delta is not None:
                     acts[op.entity_id] = max(0, cur + op.delta)
                 state = replace(state, activations_remaining=freeze_map(acts))
-            case SetNextSideOp():
-                state = replace(state, next_side=op.side)
+            case SetNextTeamOp():
+                state = replace(state, next_team=op.team)
             case TransformStateOp():
                 state = op.fn(state)
             case _:

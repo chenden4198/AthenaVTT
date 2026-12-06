@@ -9,13 +9,15 @@ from backend.engine.models import (
     ActionId,
     ActiveEffect,
     CombatState,
+    DiceRollRecord,
     EffectId,
     EntityId,
-    Faction,
     HookId,
+    PendingPrompt,
     PromptId,
     PromptKind,
     ResolutionFrame,
+    TeamId,
     TriggerTiming,
     TurnId,
     freeze_map,
@@ -83,7 +85,7 @@ type GMOverrideOp = Literal[
     "add_effect",
     "remove_effect",
     "set_activations",
-    "set_next_side",
+    "set_next_team",
     "force_end_turn",
     "custom_note",
 ]
@@ -135,7 +137,7 @@ class CombatEndedEvent:
 @dataclass(frozen=True, slots=True)
 class RoundStartedEvent:
     round_number: int
-    starting_side: Faction
+    starting_team: TeamId | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -319,8 +321,8 @@ class UpdateActivationsOp:
 
 
 @dataclass(frozen=True, slots=True)
-class SetNextSideOp:
-    side: Faction
+class SetNextTeamOp:
+    team: TeamId | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -337,6 +339,30 @@ type EngineOp = (
     | CancelParentFrameOp
     | EmitEventOp
     | UpdateActivationsOp
-    | SetNextSideOp
+    | SetNextTeamOp
     | TransformStateOp
 )
+
+
+# ---------------------------------------------------------------------------
+# Step Results & Timeline Records
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class LogEntry:
+    seq: int
+    timestamp: str
+    intent: Intent | None
+    snapshot: CombatState
+    events: tuple[GameEvent, ...] = ()
+    dice_rolls: tuple[DiceRollRecord, ...] = ()
+    reverted_to_seq: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class StepResult:
+    state: CombatState
+    events: tuple[GameEvent, ...] = ()
+    dice_rolls: tuple[DiceRollRecord, ...] = ()
+    pending_prompt: PendingPrompt | None = None

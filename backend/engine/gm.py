@@ -11,14 +11,13 @@ from backend.engine.intents import (
     GameEvent,
     PatchResourcesOp,
     RemoveEffectOp,
-    SetNextSideOp,
+    SetNextTeamOp,
     UpdateActivationsOp,
 )
 from backend.engine.models import (
     ActiveEffect,
     CombatState,
     EntityResources,
-    Faction,
     TurnPhase,
     freeze_map,
 )
@@ -93,15 +92,11 @@ def handle_gm_override(
                 (UpdateActivationsOp(intent.target_entity_id, set_to=count),),
                 events,
             )
-        case "set_next_side":
-            side = intent.payload.get("side")
-            if not isinstance(side, (Faction, str)):
-                raise EngineError("set_next_side requires payload['side']")
-            try:
-                faction = Faction(side)
-            except ValueError as exc:
-                raise EngineError(f"Invalid faction '{side}'") from exc
-            state = apply_ops(state, (SetNextSideOp(faction),), events)
+        case "set_next_team":
+            team = intent.payload.get("team")
+            if team is not None and (not isinstance(team, int) or isinstance(team, bool)):
+                raise EngineError("set_next_team requires int or None payload['team']")
+            state = apply_ops(state, (SetNextTeamOp(team),), events)
         case "force_end_turn":
             state = replace(state, resolution_stack=(), pending_prompt=None)
             if state.active_turn is not None:
