@@ -9,23 +9,34 @@ from backend.engine import (
     ActionRegistry,
     ActiveEffect,
     ActiveTurn,
+    AttackKind,
     CombatEntity,
     CombatPhase,
     CombatState,
+    DamageSpec,
+    DamageType,
+    DiceTerm,
+    DurationKind,
     EngineContext,
-    EntityStats,
-    Faction,
     HookRegistry,
     ModStage,
+    MountSlot,
+    MountType,
     StatModifier,
+    SystemProfile,
     TurnBudget,
     TurnSpent,
+    WeaponProfile,
+    WeaponRegistry,
+    WeaponSize,
+    WeaponType,
     derive_flags,
     derive_legal_actions,
     derive_stats,
     derive_turn_budget,
     freeze_map,
 )
+from tests.engine.helpers import make_entity, make_stats
 
 
 def _noop_handler(state, actor_id, payload, ctx):
@@ -65,11 +76,11 @@ class TestDerive(unittest.TestCase):
                 StatModifier("edef", ModStage.OVERRIDE, 14, priority=2),
             ),
         )
-        entity = CombatEntity(
-            id="m1",
+        entity = make_entity(
+            "m1",
             name="Mech",
-            faction=Faction.ALLIED,
-            base_stats=EntityStats(hp_max=10, speed=5, evasion=14, armor=1, edef=8),
+            team=1,
+            base_stats=make_stats(hp_max=10, speed=5, evasion=14, armor=1, edef=8),
             active_effects=(eff1,),
         )
         ctx = EngineContext()
@@ -79,6 +90,62 @@ class TestDerive(unittest.TestCase):
         self.assertEqual(stats.evasion, 10)
         self.assertEqual(stats.armor, 4)
         self.assertEqual(stats.edef, 14)
+
+    def test_system_profile_passive_stat_modifiers(self) -> None:
+        personalizations = SystemProfile(
+            system_id="sys_personalizations",
+            name="Personalizations",
+            sp_cost=1,
+            stat_modifiers=(StatModifier("hp_max", ModStage.ADD, 2),),
+        )
+        broken_sys = SystemProfile(
+            system_id="sys_broken",
+            name="Broken Plating",
+            destroyed=True,
+            stat_modifiers=(StatModifier("armor", ModStage.ADD, 2),),
+        )
+        entity = make_entity(
+            "m1",
+            base_stats=make_stats(hp_max=10, armor=1),
+            systems=(personalizations, broken_sys),
+        )
+        stats = derive_stats(self._make_state(entity), "m1", EngineContext())
+        self.assertEqual(stats.hp_max, 12)
+        self.assertEqual(stats.armor, 1)
+
+    def test_equipment_profiles_and_weapon_registry(self) -> None:
+        mount = MountSlot(mount_id="m_heavy", slot_type=MountType.HEAVY, weapon_ids=("w1",))
+        self.assertEqual(mount.slot_type, MountType.HEAVY)
+        dmg = DamageSpec(
+            damage_type=DamageType.KINETIC,
+            dice=(DiceTerm(1, 6), DiceTerm(1, 3)),
+            flat=2,
+        )
+        custom_weapon = WeaponProfile(
+            weapon_id="w1",
+            name="Custom Cannon",
+            size=WeaponSize.HEAVY,
+            weapon_type=WeaponType.CANNON,
+            attack_kind=AttackKind.RANGED,
+            damage=(dmg,),
+            handler_id="custom_cannon",
+        )
+        vanilla_weapon = WeaponProfile(
+            weapon_id="w2",
+            name="Assault Rifle",
+            size=WeaponSize.MAIN,
+            weapon_type=WeaponType.RIFLE,
+            attack_kind=AttackKind.RANGED,
+        )
+        default_fn = lambda s, a, w, t, p, c: ()
+        custom_fn = lambda s, a, w, t, p, c: ()
+        weapons = WeaponRegistry(default_handler=default_fn)
+        weapons.register("custom_cannon", custom_fn)
+        self.assertIs(weapons.resolve(custom_weapon), custom_fn)
+        self.assertIs(weapons.resolve(vanilla_weapon), default_fn)
+
+        eff = ActiveEffect(effect_id="e", name="Test")
+        self.assertEqual(eff.duration.kind, DurationKind.UNTIL_CLEARED)
 
     def test_flag_derivation(self) -> None:
         eff = ActiveEffect(
@@ -91,10 +158,10 @@ class TestDerive(unittest.TestCase):
         hooks.register_flag_modifier(
             lambda s, eid, flags, c: flags | frozenset({"hook_flag"})
         )
-        entity = CombatEntity(
-            id="m1",
+        entity = make_entity(
+            "m1",
             name="Mech",
-            faction=Faction.ALLIED,
+            team=1,
             flags=frozenset({"mech", "can_crit"}),
             active_effects=(eff,),
         )
@@ -126,11 +193,11 @@ class TestDerive(unittest.TestCase):
             ActionGrant("free_ping", "Free Ping", ActionCost.FREE),
             ActionGrant("dup_quick", "Dup Quick", ActionCost.QUICK),
         )
-        entity = CombatEntity(
-            id="m1",
+        entity = make_entity(
+            "m1",
             name="Mech",
-            faction=Faction.ALLIED,
-            base_stats=EntityStats(speed=6),
+            team=1,
+            base_stats=make_stats(speed=6),
             granted_actions=grants,
         )
         ctx = EngineContext(actions=actions)
@@ -170,10 +237,10 @@ class TestDerive(unittest.TestCase):
         hooks = HookRegistry()
         hooks.register_budget_modifier(
             lambda s, eid, b, c: TurnBudget(
+                move_spaces=b.move_spaces,
                 quick_actions=b.quick_actions,
                 full_actions=b.full_actions,
                 standard_moves=b.standard_moves,
-                move_spaces=b.move_spaces,
                 overcharges_per_turn=b.overcharges_per_turn,
                 reactions_per_turn=b.reactions_per_turn,
                 blocked_actions=frozenset({"overcharge"}),
@@ -189,10 +256,10 @@ class TestDerive(unittest.TestCase):
         hooks_no_quick = HookRegistry()
         hooks_no_quick.register_budget_modifier(
             lambda s, eid, b, c: TurnBudget(
+                move_spaces=b.move_spaces,
                 quick_actions=0,
                 full_actions=1,
                 standard_moves=b.standard_moves,
-                move_spaces=b.move_spaces,
                 overcharges_per_turn=b.overcharges_per_turn,
                 reactions_per_turn=b.reactions_per_turn,
             )
@@ -205,6 +272,20 @@ class TestDerive(unittest.TestCase):
         self.assertNotIn("boost", legal_no_quick)
         self.assertNotIn("dup_quick", legal_no_quick)
         self.assertIn("barrage", legal_no_quick)
+
+        # Reaction is not treated as allow_duplicate in derive_legal_actions
+        react_entity = make_entity(
+            "m2",
+            granted_actions=(ActionGrant("overwatch", "Overwatch", ActionCost.REACTION),),
+        )
+        state_used_react = self._make_state(
+            react_entity, TurnSpent(actions_used=("overwatch",))
+        )
+        legal_react = {
+            g.action_id
+            for g in derive_legal_actions(state_used_react, "m2", EngineContext())
+        }
+        self.assertNotIn("overwatch", legal_react)
 
 
 if __name__ == "__main__":

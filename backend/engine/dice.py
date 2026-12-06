@@ -4,7 +4,7 @@ import random
 from collections.abc import Mapping
 
 from backend.engine.intents import EngineError
-from backend.engine.models import DiceRollRecord
+from backend.engine.models import DiceRollRecord, DiceTerm, DiceTermRoll
 
 
 def ceil_div(numerator: int, denominator: int) -> int:
@@ -15,7 +15,7 @@ def ceil_div(numerator: int, denominator: int) -> int:
 
 
 class DiceRoller:
-    """Seeded, override-aware NdS dice roller with per-step roll recording."""
+    """Seeded, override-aware NdS and heterogeneous dice roller with per-step roll recording."""
 
     def __init__(
         self,
@@ -31,35 +31,58 @@ class DiceRoller:
     ) -> None:
         self._overrides = dict(overrides or {})
 
-    def roll(self, count: int, sides: int, *, label: str) -> DiceRollRecord:
-        if count < 1:
-            raise ValueError(f"dice count must be >= 1, got {count}")
-        if sides < 1:
-            raise ValueError(f"dice sides must be >= 1, got {sides}")
+    def roll(
+        self, count: int, sides: int, *, label: str, flat: int = 0
+    ) -> DiceRollRecord:
+        return self.roll_terms((DiceTerm(count=count, sides=sides),), label=label, flat=flat)
+
+    def roll_terms(
+        self,
+        terms: tuple[DiceTerm, ...],
+        *,
+        label: str,
+        flat: int = 0,
+    ) -> DiceRollRecord:
+        for term in terms:
+            if term.count < 1:
+                raise ValueError(f"dice count must be >= 1, got {term.count}")
+            if term.sides < 1:
+                raise ValueError(f"dice sides must be >= 1, got {term.sides}")
+
+        expected_dice = sum(term.count for term in terms)
+        term_rolls: list[DiceTermRoll] = []
 
         if label in self._overrides:
             vals = self._overrides.pop(label)
-            if len(vals) != count:
+            if len(vals) != expected_dice:
                 raise EngineError(
-                    f"Roll override '{label}' expected {count} dice, got {len(vals)}"
+                    f"Roll override '{label}' expected {expected_dice} dice, got {len(vals)}"
                 )
-            for v in vals:
-                if v < 1 or v > sides:
-                    raise EngineError(
-                        f"Roll override '{label}' value {v} out of range 1..{sides}"
-                    )
-            rolls = tuple(vals)
+            cursor = 0
+            for term in terms:
+                chunk = tuple(vals[cursor : cursor + term.count])
+                cursor += term.count
+                for v in chunk:
+                    if v < 1 or v > term.sides:
+                        raise EngineError(
+                            f"Roll override '{label}' value {v} out of range 1..{term.sides}"
+                        )
+                term_rolls.append(DiceTermRoll(sides=term.sides, rolls=chunk))
             overridden = True
         else:
-            rolls = tuple(self._rng.randint(1, sides) for _ in range(count))
+            for term in terms:
+                rolled = tuple(
+                    self._rng.randint(1, term.sides) for _ in range(term.count)
+                )
+                term_rolls.append(DiceTermRoll(sides=term.sides, rolls=rolled))
             overridden = False
 
+        total = sum(sum(tr.rolls) for tr in term_rolls) + flat
         record = DiceRollRecord(
             label=label,
-            count=count,
-            sides=sides,
-            rolls=rolls,
-            total=sum(rolls),
+            terms=tuple(term_rolls),
+            total=total,
+            flat=flat,
             overridden=overridden,
         )
         self._records.append(record)

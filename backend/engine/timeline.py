@@ -7,8 +7,9 @@ from backend.engine.intents import (
     EngineError,
     GMRewindIntent,
     Intent,
+    LogEntry,
 )
-from backend.engine.models import CombatState, LogEntry
+from backend.engine.models import CombatState
 from backend.engine.reducer import step
 from backend.engine.registry import EngineContext
 

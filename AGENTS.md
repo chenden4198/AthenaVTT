@@ -3,7 +3,7 @@
 
 ## 1. Security, Privacy & Environment Safety
 1. **Privacy**: Never expose or record personal information about the user (real name, keys/tokens, local paths, hardware/OS setup) anywhere in tracked files or commits. Keep any local-only notes strictly in gitignored `.opencode/local.md`.
-2. **Downloads & Dependencies**: Never download tools, binaries, or packages (`pip`, `uv`, `npm`, `pnpm`, `curl`, `wget`, etc.) without explicit user permission. Thoroughly vet approved packages (author history, stars-to-age ratio, typosquatting, source code) and pin exact versions.
+2. **Downloads & Dependencies**: Don't reinvent the wheel—prefer well-established stdlib or ecosystem packages when appropriate, but never download tools, binaries, or packages (`pip`, `uv`, `npm`, `pnpm`, `curl`, `wget`, etc.) without explicit user permission. Propose vetted packages (author history, stars-to-age ratio, typosquatting, source code) and pin exact versions.
 
 ## 2. Role Gating & Context Budget (Token Discipline)
 3. **Planning vs. Coding Roles**:
@@ -19,7 +19,7 @@
 
 ## 3. Codebase Standards
 6. **Idiomatic Data-Oriented Design (Python + TypeScript/Svelte)**:
-   - **Backend (Python)**: Use strict type annotations everywhere (`pyright`/`mypy` strict). Prefer pure functions operating on plain/immutable data (`@dataclass(frozen=True)`, Pydantic models, typed dicts). Use lightweight DI via explicit function parameters (e.g., `rng`, `registry`) and FastAPI `Depends` at server boundaries; avoid heavyweight DI containers, wrapper service classes, or single-use `IFoo`/ABC interfaces (`Protocol` only when 2+ real implementations exist).
+   - **Backend (Python)**: Use strict type annotations everywhere (`ty`/`ruff` via `uv`). Prefer pure functions operating on plain/immutable data (`@dataclass(frozen=True)`, Pydantic models, typed dicts). Use lightweight DI via explicit function parameters (e.g., `rng`, `registry`) and FastAPI `Depends` at server boundaries; avoid heavyweight DI containers, wrapper service classes, or single-use `IFoo`/ABC interfaces (`Protocol` only when 2+ real implementations exist).
    - **Frontend (TypeScript + Svelte)**: Use strict TypeScript (`strict: true`), functional modules, and thin Svelte components. Keep all Lancer rules and authoritative combat state on the Python backend—the frontend renders state and sends player/GM intents.
    - **Single Source of Truth**: Define Pydantic schemas **only** for genuine data and cross-system boundaries (WebSocket messages, REST payloads, persistence, `.lcp`/COMP/CON data). Once a contract/schema file is `[LIVE]`, it (and its generated TypeScript types) is the single source of truth—never duplicate its fields in Markdown docs.
 7. **Zero AI Bloat, Modularity & Clean Source Tree**:

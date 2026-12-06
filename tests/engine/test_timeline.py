@@ -4,13 +4,11 @@ import unittest
 
 from backend.engine import (
     ActiveEffect,
-    CombatEntity,
     CombatState,
     CombatTimeline,
     EndTurnIntent,
     EngineContext,
     EngineError,
-    Faction,
     GMOverrideIntent,
     GMRewindIntent,
     PatchResourcesOp,
@@ -19,13 +17,14 @@ from backend.engine import (
     freeze_map,
 )
 from backend.engine.ops import apply_ops
+from tests.engine.helpers import make_entity
 
 
 class TestTimeline(unittest.TestCase):
     def test_append_only_rewind_and_gm_override(self) -> None:
         entities = freeze_map({
-            "a1": CombatEntity(id="a1", name="A1", faction=Faction.ALLIED),
-            "h1": CombatEntity(id="h1", name="H1", faction=Faction.HOSTILE),
+            "a1": make_entity("a1", name="A1", team=1),
+            "h1": make_entity("h1", name="H1", team=2),
         })
         ctx = EngineContext()
         timeline = CombatTimeline.create(
@@ -72,7 +71,15 @@ class TestTimeline(unittest.TestCase):
         # force_end_turn GM override
         timeline.dispatch(GMOverrideIntent("force_end_turn", note="skip"), ctx, timestamp="t7")
         self.assertIsNone(timeline.current_state.active_turn)
-        self.assertEqual(timeline.current_state.next_side, Faction.HOSTILE)
+        self.assertEqual(timeline.current_state.next_team, 2)
+
+        # set_next_team GM override
+        timeline.dispatch(
+            GMOverrideIntent("set_next_team", payload={"team": 1}),
+            ctx,
+            timestamp="t8",
+        )
+        self.assertEqual(timeline.current_state.next_team, 1)
 
         # Out of bounds rewind raises EngineError
         with self.assertRaises(EngineError):
@@ -84,7 +91,7 @@ class TestTimeline(unittest.TestCase):
 
     def test_patch_resources_and_gm_set_resource_validation(self) -> None:
         entities = freeze_map({
-            "a1": CombatEntity(id="a1", name="A1", faction=Faction.ALLIED),
+            "a1": make_entity("a1", name="A1", team=1),
         })
         state = CombatState(combat_id="c1", entities=entities)
         ctx = EngineContext()

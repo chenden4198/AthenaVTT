@@ -20,7 +20,8 @@ from backend.engine.models import (
     DurationKind,
     EntityId,
     EntityKind,
-    Faction,
+    EntitySubtype,
+    TeamId,
     TurnPhase,
     TurnSpent,
     freeze_map,
@@ -28,8 +29,30 @@ from backend.engine.models import (
 from backend.engine.registry import EngineContext
 
 
-def opposite_side(side: Faction) -> Faction:
-    return Faction.HOSTILE if side == Faction.ALLIED else Faction.ALLIED
+def has_independent_turn(entity: CombatEntity) -> bool:
+    """Return True if an entity receives its own activations each round."""
+    return (
+        not entity.destroyed
+        and entity.kind == EntityKind.CHARACTER
+        and entity.subtype != EntitySubtype.DRONE
+        and entity.team is not None
+        and entity.activations_per_round > 0
+    )
+
+
+def next_team_in_order(
+    current_team: TeamId | None, teams: tuple[TeamId, ...]
+) -> TeamId | None:
+    """Return the next team ID in ascending cyclic order after current_team."""
+    if not teams:
+        return None
+    ordered = tuple(sorted(set(teams)))
+    if current_team is None:
+        return ordered[0]
+    for team in ordered:
+        if team > current_team:
+            return team
+    return ordered[0]
 
 
 def eligible_next_actors(
@@ -48,35 +71,52 @@ def eligible_next_actors(
         for entity in state.entities.values()
         if not entity.destroyed
         and entity.kind == EntityKind.CHARACTER
+        and entity.team is not None
         and state.activations_remaining.get(entity.id, 0) > 0
     ]
-    preferred = tuple(
-        entity.id for entity in living_with_acts if entity.faction == state.next_side
-    )
-    if preferred:
-        return preferred
+    if not living_with_acts:
+        return ()
 
-    fallback_side = opposite_side(state.next_side)
+    active_teams = tuple(
+        sorted({entity.team for entity in living_with_acts if entity.team is not None})
+    )
+    if state.next_team in active_teams:
+        target_team = state.next_team
+    else:
+        target_team = next_team_in_order(state.next_team, active_teams)
+
     return tuple(
-        entity.id for entity in living_with_acts if entity.faction == fallback_side
+        entity.id for entity in living_with_acts if entity.team == target_team
     )
 
 
 def init_round(
-    state: CombatState, round_number: int, starting_side: Faction
+    state: CombatState,
+    round_number: int,
+    starting_team: TeamId | None = None,
 ) -> CombatState:
     activations = {
         eid: entity.activations_per_round
         for eid, entity in state.entities.items()
-        if not entity.destroyed
-        and entity.kind == EntityKind.CHARACTER
-        and entity.activations_per_round > 0
+        if has_independent_turn(entity)
     }
+    if starting_team is None:
+        active_teams = tuple(
+            sorted(
+                {
+                    state.entities[eid].team
+                    for eid in activations
+                    if state.entities[eid].team is not None
+                }
+            )
+        )
+        starting_team = active_teams[0] if active_teams else None
+
     return replace(
         state,
         round_number=round_number,
         phase=CombatPhase.AWAITING_TURN,
-        next_side=starting_side,
+        next_team=starting_team,
         activations_remaining=freeze_map(activations),
         active_turn=None,
     )
@@ -172,6 +212,10 @@ def begin_turn(
             raise EngineError(f"Unknown entity '{aid}'")
         if entity.destroyed:
             raise EngineError(f"Destroyed entity '{aid}' cannot take a turn")
+        if entity.kind != EntityKind.CHARACTER:
+            raise EngineError(
+                f"Non-character entity '{aid}' ({entity.subtype}) cannot take a turn"
+            )
 
     primary_id = actor_ids[0]
     if not bypass_schedule:
@@ -251,7 +295,7 @@ def finish_turn(
         events.extend(exp_events)
 
     primary_actor = new_entities[turn.actor_ids[0]]
-    last_turn_side = primary_actor.faction
+    last_turn_team = primary_actor.team
 
     events.append(
         TurnEndedEvent(
@@ -261,27 +305,34 @@ def finish_turn(
         )
     )
 
-    any_remaining = any(
-        not entity.destroyed
-        and entity.kind == EntityKind.CHARACTER
-        and state.activations_remaining.get(eid, 0) > 0
+    remaining_entities = [
+        entity
         for eid, entity in new_entities.items()
-    )
+        if not entity.destroyed
+        and entity.kind == EntityKind.CHARACTER
+        and entity.team is not None
+        and state.activations_remaining.get(eid, 0) > 0
+    ]
 
     base_next = replace(
         state,
         entities=freeze_map(new_entities),
-        last_turn_side=last_turn_side,
+        last_turn_team=last_turn_team,
         active_turn=None,
     )
 
-    if any_remaining:
-        next_side = opposite_side(last_turn_side)
+    if remaining_entities:
+        remaining_teams = tuple(
+            sorted(
+                {e.team for e in remaining_entities if e.team is not None}
+            )
+        )
+        next_team = next_team_in_order(last_turn_team, remaining_teams)
         return (
             replace(
                 base_next,
                 phase=CombatPhase.AWAITING_TURN,
-                next_side=next_side,
+                next_team=next_team,
             ),
             tuple(events),
         )
@@ -296,13 +347,21 @@ def finish_turn(
 def advance_to_next_round(
     state: CombatState,
 ) -> tuple[CombatState, tuple[GameEvent, ...]]:
-    last_side = state.last_turn_side or Faction.HOSTILE
-    next_opener = opposite_side(last_side)
+    next_round_teams = tuple(
+        sorted(
+            {
+                entity.team
+                for entity in state.entities.values()
+                if has_independent_turn(entity) and entity.team is not None
+            }
+        )
+    )
+    next_opener = next_team_in_order(state.last_turn_team, next_round_teams)
     next_round_num = state.round_number + 1
     rolled_state = init_round(state, next_round_num, next_opener)
     events: tuple[GameEvent, ...] = (
         RoundStartedEvent(
-            round_number=next_round_num, starting_side=next_opener
+            round_number=next_round_num, starting_team=next_opener
         ),
     )
     return rolled_state, events

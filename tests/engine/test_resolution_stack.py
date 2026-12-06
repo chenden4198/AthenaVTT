@@ -9,13 +9,11 @@ from backend.engine import (
     ActionGrant,
     ActionRegistry,
     CancelParentFrameOp,
-    CombatEntity,
     CombatState,
     DiceRoller,
     EndTurnIntent,
     EngineContext,
     EngineError,
-    Faction,
     HookRegistry,
     MoveIntent,
     PatchResourcesOp,
@@ -31,6 +29,7 @@ from backend.engine import (
     freeze_map,
     step,
 )
+from tests.engine.helpers import make_entity
 
 
 class TestResolutionStack(unittest.TestCase):
@@ -50,11 +49,11 @@ class TestResolutionStack(unittest.TestCase):
             )
         )
         entities = freeze_map({
-            "a1": CombatEntity(id="a1", name="Allied", faction=Faction.ALLIED, position=(0, 0)),
-            "h1": CombatEntity(
-                id="h1",
+            "a1": make_entity("a1", name="Allied", team=1, position=(0, 0)),
+            "h1": make_entity(
+                "h1",
                 name="Hostile",
-                faction=Faction.HOSTILE,
+                team=2,
                 position=(1, 0),
                 granted_actions=(ActionGrant("overwatch", "Overwatch", ActionCost.REACTION),),
             ),
@@ -102,12 +101,12 @@ class TestResolutionStack(unittest.TestCase):
             )
         )
         entities = freeze_map({
-            "a1": CombatEntity(id="a1", name="A1", faction=Faction.ALLIED, position=(0, 0)),
-            "a2": CombatEntity(id="a2", name="A2", faction=Faction.ALLIED, position=(0, 5)),
-            "h1": CombatEntity(
-                id="h1",
+            "a1": make_entity("a1", name="A1", team=1, position=(0, 0)),
+            "a2": make_entity("a2", name="A2", team=1, position=(0, 5)),
+            "h1": make_entity(
+                "h1",
                 name="H1",
-                faction=Faction.HOSTILE,
+                team=2,
                 position=(1, 0),
                 granted_actions=(
                     ActionGrant(
@@ -192,8 +191,8 @@ class TestResolutionStack(unittest.TestCase):
         )
 
         entities = freeze_map({
-            "a1": CombatEntity(id="a1", name="A1", faction=Faction.ALLIED),
-            "h1": CombatEntity(id="h1", name="H1", faction=Faction.HOSTILE),
+            "a1": make_entity("a1", name="A1", team=1),
+            "h1": make_entity("h1", name="H1", team=2),
         })
         ctx = EngineContext(hooks=hooks)
         state = step(CombatState(combat_id="c1", entities=entities), StartCombatIntent(), ctx).state
@@ -231,7 +230,7 @@ class TestResolutionStack(unittest.TestCase):
             )
         )
         entities = freeze_map({
-            "a1": CombatEntity(id="a1", name="A1", faction=Faction.ALLIED),
+            "a1": make_entity("a1", name="A1", team=1),
         })
         ctx = EngineContext(hooks=hooks)
         state = step(CombatState(combat_id="c1", entities=entities), StartCombatIntent(), ctx).state
@@ -256,10 +255,10 @@ class TestResolutionStack(unittest.TestCase):
             )
         )
         entities = freeze_map({
-            "a1": CombatEntity(
-                id="a1",
+            "a1": make_entity(
+                "a1",
                 name="A1",
-                faction=Faction.ALLIED,
+                team=1,
                 granted_actions=(ActionGrant("strike", "Strike", ActionCost.QUICK),),
             ),
         })
@@ -304,20 +303,20 @@ class TestResolutionStack(unittest.TestCase):
             )
         )
         entities = freeze_map({
-            "a1": CombatEntity(
-                id="a1",
+            "a1": make_entity(
+                "a1",
                 name="A1",
-                faction=Faction.ALLIED,
+                team=1,
                 granted_actions=(
                     ActionGrant(
                         "limited_shot", "Limited Shot", ActionCost.QUICK, uses_remaining=1
                     ),
                 ),
             ),
-            "h1": CombatEntity(
-                id="h1",
+            "h1": make_entity(
+                "h1",
                 name="H1",
-                faction=Faction.HOSTILE,
+                team=2,
                 granted_actions=(
                     ActionGrant("counter", "Counter", ActionCost.REACTION, uses_remaining=1),
                 ),
@@ -352,7 +351,7 @@ class TestResolutionStack(unittest.TestCase):
             lambda s, eid, b, c: replace(b, standard_moves=0)
         )
         entities = freeze_map({
-            "a1": CombatEntity(id="a1", name="A1", faction=Faction.ALLIED, position=(0, 0)),
+            "a1": make_entity("a1", name="A1", team=1, position=(0, 0)),
         })
         ctx = EngineContext(hooks=hooks)
         state = step(CombatState(combat_id="c1", entities=entities), StartCombatIntent(), ctx).state
