@@ -1,6 +1,8 @@
 # OpenCode local config, commands, and notes
 .opencode/
 Documentation/MUSINGS.md
+Lancer-Content
+Documentation/Agents/Handoffs/
 
 # Python
 __pycache__/
