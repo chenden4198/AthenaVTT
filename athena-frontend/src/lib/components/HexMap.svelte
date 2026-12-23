@@ -47,15 +47,90 @@
 		['7,9', 1]
 	]);
 
+	// NPC 3 sits near the top-right corner under an Aegis Shield: their
+	// hex plus every adjacent hex (burst 1) is tinted.
+	const SHIELD_CENTER = { r: 1, c: 12 };
+
+	function adjacentTiles(r: number, c: number): { r: number; c: number }[] {
+		const odd = Math.abs(r % 2) === 1;
+		return odd
+			? [
+					{ r: r - 1, c },
+					{ r: r - 1, c: c + 1 },
+					{ r, c: c - 1 },
+					{ r, c: c + 1 },
+					{ r: r + 1, c },
+					{ r: r + 1, c: c + 1 }
+				]
+			: [
+					{ r: r - 1, c: c - 1 },
+					{ r: r - 1, c },
+					{ r, c: c - 1 },
+					{ r, c: c + 1 },
+					{ r: r + 1, c: c - 1 },
+					{ r: r + 1, c }
+				];
+	}
+
+	const shieldTiles = new Set(
+		[SHIELD_CENTER, ...adjacentTiles(SHIELD_CENTER.r, SHIELD_CENTER.c)]
+			.filter(({ r, c }) => r >= 0 && r < MAP_ROWS && c >= 0 && c < MAP_COLS)
+			.map(({ r, c }) => `${r},${c}`)
+	);
+
 	// Placeholder units. mech 2 stands on the height-2 plateau; mech 3 is
 	// the player's own mech (cyan). Mech hp/heat mirror the roster in
 	// +page.svelte (map bars only).
 	const units: Unit[] = [
-		{ r: 1, c: 2, side: 'mech', name: 'mech 1', hp: { value: 10, max: 12 }, heat: { value: 0, max: 8 } },
-		{ r: 3, c: 5, side: 'mech', name: 'mech 2', hp: { value: 9, max: 12 }, heat: { value: 2, max: 8 } },
-		{ r: 8, c: 3, side: 'mech', name: 'mech 3', you: true, hp: { value: 11, max: 12 }, heat: { value: 1, max: 8 } },
-		{ r: 4, c: 9, side: 'npc', name: 'npc 1', hp: { value: 6, max: 10 }, heat: { value: 1, max: 6 } },
-		{ r: 6, c: 1, side: 'npc', name: 'npc 2', hp: { value: 10, max: 14 }, heat: { value: 3, max: 6 } }
+		{
+			r: 1,
+			c: 2,
+			side: 'mech',
+			name: 'mech 1',
+			hp: { value: 10, max: 12 },
+			heat: { value: 0, max: 8 }
+		},
+		{
+			r: 3,
+			c: 5,
+			side: 'mech',
+			name: 'mech 2',
+			hp: { value: 9, max: 12 },
+			heat: { value: 2, max: 8 }
+		},
+		{
+			r: 8,
+			c: 3,
+			side: 'mech',
+			name: 'mech 3',
+			you: true,
+			hp: { value: 11, max: 12 },
+			heat: { value: 1, max: 8 }
+		},
+		{
+			r: 4,
+			c: 9,
+			side: 'npc',
+			name: 'npc 1',
+			hp: { value: 6, max: 10 },
+			heat: { value: 1, max: 6 }
+		},
+		{
+			r: 6,
+			c: 1,
+			side: 'npc',
+			name: 'npc 2',
+			hp: { value: 10, max: 14 },
+			heat: { value: 3, max: 6 }
+		},
+		{
+			r: 1,
+			c: 12,
+			side: 'npc',
+			name: 'npc 3',
+			hp: { value: 8, max: 10 },
+			heat: { value: 0, max: 6 }
+		}
 	];
 
 	let container: HTMLDivElement;
@@ -121,6 +196,7 @@
 		const down = token('--down', '#b3261e');
 		const heat = token('--heat', '#4f94cd');
 		const select = token('--select', '#00b8d4');
+		const shield = token('--shield', '#f6d6d6');
 
 		// Everything off-map is a flat void shade.
 		ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -152,7 +228,7 @@
 			for (let c = cMin; c <= cMax; c++) {
 				if (heightAt(r, c) > 0) continue;
 				const { x, y } = hexCenter(r, c);
-				fillHex(ctx, x, y, bg);
+				fillHex(ctx, x, y, shieldTiles.has(`${r},${c}`) ? shield : bg);
 				strokeHex(ctx, x, y, line);
 			}
 			// Prism walls: the base hexagon filled with the wall shade.
@@ -167,7 +243,7 @@
 				const hgt = heightAt(r, c);
 				if (hgt === 0) continue;
 				const { x, y } = hexCenter(r, c);
-				fillHex(ctx, x, y - hgt * LIFT, panel);
+				fillHex(ctx, x, y - hgt * LIFT, shieldTiles.has(`${r},${c}`) ? shield : panel);
 				strokeHex(ctx, x, y - hgt * LIFT, line);
 			}
 		}
@@ -180,6 +256,15 @@
 			const { x, y } = hexCenter(u.r, u.c);
 			const cy = y - heightAt(u.r, u.c) * LIFT;
 
+			// Blue line tracing the inside edge of the selected unit's hex.
+			if (u.name === selectedName) {
+				ctx.beginPath();
+				hexPath(ctx, x, cy, HEX_SIZE - 3);
+				ctx.lineWidth = 2 / cam.zoom;
+				ctx.strokeStyle = select;
+				ctx.stroke();
+			}
+
 			ctx.beginPath();
 			ctx.arc(x, cy, UNIT_R, 0, Math.PI * 2);
 			// Own mech is cyan; other mechs green; NPCs red.
@@ -188,15 +273,6 @@
 			ctx.lineWidth = 2 / cam.zoom;
 			ctx.strokeStyle = panel;
 			ctx.stroke();
-
-			// Cyan selection ring around the selected unit's icon.
-			if (u.name === selectedName) {
-				ctx.beginPath();
-				ctx.arc(x, cy, UNIT_R + 3, 0, Math.PI * 2);
-				ctx.lineWidth = 2 / cam.zoom;
-				ctx.strokeStyle = select;
-				ctx.stroke();
-			}
 
 			if (u.side === 'mech') {
 				unitBar(ctx, x, cy - UNIT_R + 1, u.heat.value / u.heat.max, heat, line, lineSoft);
@@ -214,11 +290,11 @@
 		}
 	}
 
-	function hexPath(ctx: CanvasRenderingContext2D, cx: number, cy: number) {
+	function hexPath(ctx: CanvasRenderingContext2D, cx: number, cy: number, radius = HEX_SIZE) {
 		for (let i = 0; i < 6; i++) {
 			const angle = (Math.PI / 180) * (60 * i - 90);
-			const px = cx + HEX_SIZE * Math.cos(angle);
-			const py = cy + HEX_SIZE * Math.sin(angle);
+			const px = cx + radius * Math.cos(angle);
+			const py = cy + radius * Math.sin(angle);
 			if (i === 0) ctx.moveTo(px, py);
 			else ctx.lineTo(px, py);
 		}

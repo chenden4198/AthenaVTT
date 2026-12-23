@@ -51,7 +51,8 @@
 			}
 		},
 		{ name: 'npc 1', hidden: true },
-		{ name: 'npc 2', hidden: true }
+		{ name: 'npc 2', hidden: true },
+		{ name: 'npc 3', hidden: true }
 	];
 
 	let selectedName = $state('mech 3');
@@ -62,7 +63,7 @@
 
 <div class="shell">
 	<div class="map">
-		<HexMap {selectedName} onUnitClick={(name) => (selectedName = name)} />
+		<HexMap {selectedName} onUnitClick={(name: string) => (selectedName = name)} />
 	</div>
 
 	<ActionsView />

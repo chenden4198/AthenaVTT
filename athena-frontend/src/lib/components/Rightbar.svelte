@@ -1,6 +1,17 @@
 <script lang="ts">
+	import ActivationsView from './ActivationsView.svelte';
+
 	// Example combat-log feed: turn markers, actions with roll/damage
 	// lines, and system flavour text. Newest entry sits at the bottom.
+
+	type Tab = 'log' | 'activations';
+
+	const tabs: { id: Tab; label: string }[] = [
+		{ id: 'log', label: 'LOG' },
+		{ id: 'activations', label: 'ACTIVATIONS' }
+	];
+
+	let activeTab = $state<Tab>('log');
 
 	type Die = 'd20' | 'd6';
 
@@ -27,6 +38,20 @@
 		| { t: 'system'; header: string; text: string };
 
 	const log: Entry[] = [
+		{ t: 'turn', text: 'Mech 2 Activates' },
+		{
+			t: 'system',
+			header: 'Mech 2 uses Core Power',
+			text: 'Core Power refills all of their charges.'
+		},
+		{ t: 'turn', text: 'Mech 2 ends Activation' },
+		{ t: 'turn', text: 'NPC 3 Activates' },
+		{
+			t: 'system',
+			header: 'NPC 3 deploys Aegis Shield',
+			text: 'NPC 3 deploys an Aegis Shield around them, covering their tile and every adjacent tile (burst 1).'
+		},
+		{ t: 'turn', text: 'NPC 3 ends Activation' },
 		{ t: 'turn', text: 'Mech1 Activates' },
 		{
 			t: 'action',
@@ -107,11 +132,13 @@
 		{ t: 'turn', text: 'NPC 2 Ends Activation' }
 	];
 
-	let logEl: HTMLDivElement;
+	let logEl = $state<HTMLDivElement>();
 
 	$effect(() => {
 		// Start scrolled to the newest entry, like a chat.
-		logEl.scrollTop = logEl.scrollHeight;
+		if (activeTab === 'log' && logEl) {
+			logEl.scrollTop = logEl.scrollHeight;
+		}
 	});
 
 	function opSign(tk: Token): string {
@@ -122,64 +149,85 @@
 </script>
 
 <aside class="rightbar">
-	<div class="log" bind:this={logEl}>
-		{#each log as entry, i (i)}
-			{#if entry.t === 'turn'}
-				<div class="turn">
-					<span class="mech-img" title="placeholder mech image"></span>
-					<span class="turn-text">{entry.text}</span>
-				</div>
-			{:else if entry.t === 'action'}
-				<div class="card">
-					<div class="card-head">{entry.header}</div>
-					{#each entry.lines as line, j (j)}
-						{#if line.t === 'divider'}
-							<div class="divider"></div>
-						{:else}
-							<div class="roll-line">
-								<span class="who">{line.who}</span>
-								<span class="sep"></span>
-								{#each line.tokens as tk, k (k)}
-									{#if k > 0}<span class="op">{opSign(tk)}</span>{/if}
-									{#if tk.t === 'die'}
-										<span class="chip {tk.die}"><span class="num">{tk.n}</span></span>
-									{:else if tk.t === 'armour'}
-										<span class="chip shield"><span class="num">{tk.n}</span></span>
-									{:else}
-										<span class="num plain">{Math.abs(tk.n)}</span>
-									{/if}
-								{/each}
-								<span class="op">=</span>
-								<span class="num total" class:dmg={line.dmg}>{line.total}</span>
-								{#if line.compare}
-									<span class="cmp">
-										{line.compare.hit ? '>' : '<'} {line.compare.against} {line.compare.value}
-									</span>
-								{/if}
-								{#if line.outcome}
-									<span class="sep"></span>
-									<span
-										class="outcome"
-										class:good={line.outcome.good}
-										class:bad={!line.outcome.good}
-										class:crit={line.outcome.text === 'crit!'}
-									>
-										{line.outcome.text}
-									</span>
-								{/if}
-								{#if line.dmg}<span class="dmg-unit">dmg</span>{/if}
-							</div>
-						{/if}
-					{/each}
-				</div>
-			{:else}
-				<div class="card">
-					<div class="card-head">{entry.header}</div>
-					<p class="sys-text">{entry.text}</p>
-				</div>
-			{/if}
+	<div class="tabs" role="tablist" aria-label="Right panel">
+		{#each tabs as t (t.id)}
+			<button
+				type="button"
+				class="tab"
+				class:active={activeTab === t.id}
+				role="tab"
+				aria-selected={activeTab === t.id}
+				onclick={() => (activeTab = t.id)}
+			>
+				{t.label}
+			</button>
 		{/each}
 	</div>
+
+	{#if activeTab === 'log'}
+		<div class="log" bind:this={logEl} role="tabpanel">
+			{#each log as entry, i (i)}
+				{#if entry.t === 'turn'}
+					<div class="turn">
+						<span class="mech-img" title="placeholder mech image"></span>
+						<span class="turn-text">{entry.text}</span>
+					</div>
+				{:else if entry.t === 'action'}
+					<div class="card">
+						<div class="card-head">{entry.header}</div>
+						{#each entry.lines as line, j (j)}
+							{#if line.t === 'divider'}
+								<div class="divider"></div>
+							{:else}
+								<div class="roll-line">
+									<span class="who">{line.who}</span>
+									<span class="sep"></span>
+									{#each line.tokens as tk, k (k)}
+										{#if k > 0}<span class="op">{opSign(tk)}</span>{/if}
+										{#if tk.t === 'die'}
+											<span class="chip {tk.die}"><span class="num">{tk.n}</span></span>
+										{:else if tk.t === 'armour'}
+											<span class="chip shield"><span class="num">{tk.n}</span></span>
+										{:else}
+											<span class="num plain">{Math.abs(tk.n)}</span>
+										{/if}
+									{/each}
+									<span class="op">=</span>
+									<span class="num total" class:dmg={line.dmg}>{line.total}</span>
+									{#if line.compare}
+										<span class="cmp">
+											{line.compare.hit ? '>' : '<'}
+											{line.compare.against}
+											{line.compare.value}
+										</span>
+									{/if}
+									{#if line.outcome}
+										<span class="sep"></span>
+										<span
+											class="outcome"
+											class:good={line.outcome.good}
+											class:bad={!line.outcome.good}
+											class:crit={line.outcome.text === 'crit!'}
+										>
+											{line.outcome.text}
+										</span>
+									{/if}
+									{#if line.dmg}<span class="dmg-unit">dmg</span>{/if}
+								</div>
+							{/if}
+						{/each}
+					</div>
+				{:else}
+					<div class="card">
+						<div class="card-head">{entry.header}</div>
+						<p class="sys-text">{entry.text}</p>
+					</div>
+				{/if}
+			{/each}
+		</div>
+	{:else}
+		<ActivationsView />
+	{/if}
 </aside>
 
 <style>
@@ -193,6 +241,41 @@
 		flex-direction: column;
 		background: var(--panel-hi);
 		border-left: 1px solid var(--line);
+	}
+
+	.tabs {
+		display: flex;
+		flex: none;
+		border-bottom: 1px solid var(--line);
+	}
+
+	.tab {
+		flex: 1;
+		height: 34px;
+		padding: 0 10px;
+		font-size: 12px;
+		letter-spacing: 0.08em;
+		color: var(--dim);
+		background: var(--panel-hi);
+		border: none;
+		border-bottom: 2px solid transparent;
+		border-radius: 0;
+	}
+
+	.tab + .tab {
+		border-left: 1px solid var(--line-soft);
+	}
+
+	.tab:hover {
+		color: var(--text);
+		background: var(--panel);
+		cursor: pointer;
+	}
+
+	.tab.active {
+		color: var(--text);
+		background: var(--panel);
+		border-bottom-color: var(--accent);
 	}
 
 	.log {
@@ -231,8 +314,7 @@
 		flex: none;
 		border: 1px solid var(--line);
 		background:
-			repeating-linear-gradient(45deg, var(--accent-dim) 0 2px, transparent 2px 5px),
-			var(--panel);
+			repeating-linear-gradient(45deg, var(--accent-dim) 0 2px, transparent 2px 5px), var(--panel);
 	}
 
 	/* Chat-style cards for actions and systems. */
