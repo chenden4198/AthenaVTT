@@ -3,14 +3,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
-from types import MappingProxyType
-from typing import Literal
 
-
-def freeze_map[K, V](data: Mapping[K, V] | None = None) -> Mapping[K, V]:
-    """Return an immutable MappingProxyType copy of a mapping."""
-    return MappingProxyType(dict(data or {}))
-
+from frozendict import frozendict
 
 type EntityId = str
 type TeamId = int
@@ -168,6 +162,18 @@ class PromptKind(StrEnum):
     TURN_SELECTION = "TURN_SELECTION"
 
 
+class ActionStage(StrEnum):
+    BEFORE = "BEFORE"
+    EXECUTE = "EXECUTE"
+    AFTER = "AFTER"
+
+
+class MoveStage(StrEnum):
+    BEFORE = "BEFORE"
+    STEP = "STEP"
+    AFTER = "AFTER"
+
+
 @dataclass(frozen=True, slots=True)
 class Tag:
     name: str
@@ -243,6 +249,28 @@ class ActionGrant:
 
 
 @dataclass(frozen=True, slots=True)
+class ReactionGrant:
+    action_id: ActionId
+    name: str
+    source_id: str | None = None
+    tags: tuple[Tag, ...] = ()
+    uses_remaining: int | None = None
+    max_uses_per_round: int | None = 1
+    uses_since_last_turn: int = 0
+    trigger_timing: TriggerTiming | None = None
+    grant_id: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.grant_id:
+            default_id = (
+                f"{self.action_id}:{self.source_id}"
+                if self.source_id
+                else self.action_id
+            )
+            object.__setattr__(self, "grant_id", default_id)
+
+
+@dataclass(frozen=True, slots=True)
 class Duration:
     kind: DurationKind
     applied_on_turn_id: TurnId | None = None
@@ -268,7 +296,7 @@ class ActiveEffect:
     add_flags: frozenset[str] = frozenset()
     remove_flags: frozenset[str] = frozenset()
     tags: tuple[Tag, ...] = ()
-    data: Mapping[str, object] = field(default_factory=freeze_map)
+    data: Mapping[str, object] = field(default_factory=frozendict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -336,11 +364,8 @@ class CombatEntity:
     weapons: tuple[WeaponProfile, ...] = ()
     systems: tuple[SystemProfile, ...] = ()
     granted_actions: tuple[ActionGrant, ...] = ()
+    granted_reactions: tuple[ReactionGrant, ...] = ()
     active_effects: tuple[ActiveEffect, ...] = ()
-    reactions_used_this_turn: int = 0
-    reaction_uses_since_last_turn: Mapping[ActionId, int] = field(
-        default_factory=freeze_map
-    )
     owner_id: EntityId | None = None
 
 
@@ -372,7 +397,10 @@ class ActiveTurn:
     round_number: int
     actor_ids: tuple[EntityId, ...]
     phase: TurnPhase = TurnPhase.START
-    spent_by_actor: Mapping[EntityId, TurnSpent] = field(default_factory=freeze_map)
+    spent_by_actor: Mapping[EntityId, TurnSpent] = field(default_factory=frozendict)
+    reactions_used_by_actor: Mapping[EntityId, int] = field(default_factory=frozendict)
+    turn_start_dispatched: bool = False
+    turn_end_dispatched: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -395,7 +423,7 @@ class TriggerEntry:
     priority: int = 0
     source_entity_id: EntityId | None = None
     label: str = ""
-    payload: Mapping[str, object] = field(default_factory=freeze_map)
+    payload: Mapping[str, object] = field(default_factory=frozendict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -404,7 +432,7 @@ class PromptOption:
     label: str
     actor_id: EntityId | None = None
     action_id: ActionId | None = None
-    payload: Mapping[str, object] = field(default_factory=freeze_map)
+    payload: Mapping[str, object] = field(default_factory=frozendict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -416,7 +444,7 @@ class PendingPrompt:
     allowed_actor_ids: tuple[EntityId, ...] = ()
     gm_only: bool = False
     frame_seq: int | None = None
-    metadata: Mapping[str, object] = field(default_factory=freeze_map)
+    metadata: Mapping[str, object] = field(default_factory=frozendict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -441,9 +469,10 @@ class ActionFrame:
     action_id: ActionId
     cost: ActionCost
     target_ids: tuple[EntityId, ...] = ()
-    payload: Mapping[str, object] = field(default_factory=freeze_map)
+    payload: Mapping[str, object] = field(default_factory=frozendict)
     is_reaction: bool = False
-    stage: Literal["BEFORE", "EXECUTE", "AFTER"] = "BEFORE"
+    reaction_grant_id: str | None = None
+    stage: ActionStage = ActionStage.BEFORE
     cancelled: bool = False
 
 
@@ -453,28 +482,21 @@ class MoveFrame:
     actor_id: EntityId
     path: tuple[tuple[int, int], ...]
     involuntary: bool = False
+    linked_actor_ids: tuple[EntityId, ...] = ()
     step_index: int = 0
     spaces_moved: int = 0
-    stage: Literal["BEFORE", "STEP", "AFTER"] = "BEFORE"
+    stage: MoveStage = MoveStage.BEFORE
     cancelled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
-class TriggerQueueFrame:
+class TimingWindowFrame:
     frame_seq: int
     timing: TriggerTiming
-    triggers: tuple[TriggerEntry, ...]
-    payload: Mapping[str, object] = field(default_factory=freeze_map)
-    awaiting_prompt_id: PromptId | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class ReactionWindowFrame:
-    frame_seq: int
-    timing: TriggerTiming
-    triggering_actor_id: EntityId | None
-    eligible_options: tuple[PromptOption, ...]
-    payload: Mapping[str, object] = field(default_factory=freeze_map)
+    payload: Mapping[str, object] = field(default_factory=frozendict)
+    triggering_actor_id: EntityId | None = None
+    resolved_trigger_ids: tuple[HookId, ...] = ()
+    handled_reaction_keys: tuple[str, ...] = ()
     awaiting_prompt_id: PromptId | None = None
 
 
@@ -485,17 +507,22 @@ class ChoiceFrame:
     title: str
     options: tuple[PromptOption, ...]
     callback_hook_id: HookId
-    payload: Mapping[str, object] = field(default_factory=freeze_map)
+    payload: Mapping[str, object] = field(default_factory=frozendict)
     awaiting_prompt_id: PromptId | None = None
 
 
 type ResolutionFrame = (
     ActionFrame
     | MoveFrame
-    | TriggerQueueFrame
-    | ReactionWindowFrame
+    | TimingWindowFrame
     | ChoiceFrame
 )
+
+
+@dataclass(frozen=True, slots=True)
+class PausedTurn:
+    turn: ActiveTurn
+    saved_stack: tuple[ResolutionFrame, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -505,9 +532,10 @@ class CombatState:
     phase: CombatPhase = CombatPhase.INIT
     next_team: TeamId | None = None
     last_turn_team: TeamId | None = None
-    activations_remaining: Mapping[EntityId, int] = field(default_factory=freeze_map)
+    activations_remaining: Mapping[EntityId, int] = field(default_factory=frozendict)
     active_turn: ActiveTurn | None = None
-    entities: Mapping[EntityId, CombatEntity] = field(default_factory=freeze_map)
+    paused_turns: tuple[PausedTurn, ...] = ()
+    entities: Mapping[EntityId, CombatEntity] = field(default_factory=frozendict)
     resolution_stack: tuple[ResolutionFrame, ...] = ()
     pending_prompt: PendingPrompt | None = None
     turn_counter: int = 0

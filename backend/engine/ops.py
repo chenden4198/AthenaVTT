@@ -3,36 +3,49 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import assert_never
 
+from frozendict import frozendict
+
 from backend.engine.intents import (
+    AdjustActivationsOp,
     ApplyEffectOp,
     CancelParentFrameOp,
     EffectAppliedEvent,
     EffectExpiredEvent,
     EmitEventOp,
+    EndTurnOp,
     EngineError,
     EngineOp,
     GameEvent,
+    InterruptTurnOp,
     PatchEntityFlagsOp,
     PatchResourcesOp,
     PushFrameOp,
     RemoveEffectOp,
+    SetActivationsOp,
     SetNextTeamOp,
     TransformStateOp,
-    UpdateActivationsOp,
 )
 from backend.engine.models import (
     ActionCost,
     ActionFrame,
     ActionId,
+    ActionStage,
     ActiveEffect,
+    ChoiceFrame,
     CombatEntity,
+    CombatPhase,
     CombatState,
     EntityId,
     MoveFrame,
+    MoveStage,
+    PausedTurn,
     ResolutionFrame,
+    TimingWindowFrame,
+    TurnPhase,
     TurnSpent,
-    freeze_map,
 )
+from backend.engine.registry import EngineContext
+from backend.engine.scheduler import begin_turn
 
 
 def alloc_seq(state: CombatState) -> tuple[int, CombatState]:
@@ -69,9 +82,9 @@ def require_entity(state: CombatState, entity_id: EntityId) -> CombatEntity:
 def update_entity(
     state: CombatState, entity_id: EntityId, entity: CombatEntity
 ) -> CombatState:
-    entities = dict(state.entities)
-    entities[entity_id] = entity
-    return replace(state, entities=freeze_map(entities))
+    return replace(
+        state, entities=frozendict({**state.entities, entity_id: entity})
+    )
 
 
 def debit_turn_spent(
@@ -134,20 +147,24 @@ def debit_turn_spent(
             actions_used=(*new_spent.actions_used, action_id),
         )
 
-    spent_map = dict(turn.spent_by_actor)
-    spent_map[actor_id] = new_spent
     return replace(
         state,
-        active_turn=replace(turn, spent_by_actor=freeze_map(spent_map)),
+        active_turn=replace(
+            turn,
+            spent_by_actor=frozendict({**turn.spent_by_actor, actor_id: new_spent}),
+        ),
     )
 
 
 def debit_action_grant_use(
-    state: CombatState, actor_id: EntityId, action_id: ActionId
+    state: CombatState,
+    actor_id: EntityId,
+    action_id: ActionId,
 ) -> CombatState:
     entity = state.entities.get(actor_id)
     if entity is None:
         return state
+
     grants = list(entity.granted_actions)
     for idx, grant in enumerate(grants):
         if (
@@ -166,20 +183,26 @@ def apply_ops(
     state: CombatState,
     ops: tuple[EngineOp, ...],
     events: list[GameEvent],
+    *,
+    executing_frame_seq: int | None = None,
+    ctx: EngineContext | None = None,
 ) -> CombatState:
     for op in ops:
         match op:
             case ApplyEffectOp():
                 entity = require_entity(state, op.entity_id)
-                new_effects = (*entity.active_effects, op.effect)
+                effect = op.effect
+                if not isinstance(effect.data, frozendict):
+                    effect = replace(effect, data=frozendict(effect.data))
+                new_effects = (*entity.active_effects, effect)
                 state = update_entity(
                     state, op.entity_id, replace(entity, active_effects=new_effects)
                 )
                 events.append(
                     EffectAppliedEvent(
                         entity_id=op.entity_id,
-                        effect_id=op.effect.effect_id,
-                        name=op.effect.name,
+                        effect_id=effect.effect_id,
+                        name=effect.name,
                     )
                 )
             case RemoveEffectOp():
@@ -213,11 +236,36 @@ def apply_ops(
                     state, op.entity_id, replace(entity, flags=new_flags)
                 )
             case PushFrameOp():
-                state = push_frame(state, op.frame)
+                frame = op.frame
+                if frame.frame_seq <= 0:
+                    seq, state = alloc_seq(state)
+                    frame = replace(frame, frame_seq=seq)
+                else:
+                    state = replace(
+                        state,
+                        next_frame_seq=max(
+                            state.next_frame_seq, frame.frame_seq + 1
+                        ),
+                    )
+                if isinstance(
+                    frame, (ActionFrame, TimingWindowFrame, ChoiceFrame)
+                ) and not isinstance(frame.payload, frozendict):
+                    frame = replace(frame, payload=frozendict(frame.payload))
+                state = push_frame(state, frame)
             case CancelParentFrameOp():
                 stack = list(state.resolution_stack)
-                # Cancel nearest ActionFrame or MoveFrame below the top frame
-                for idx in range(len(stack) - 2, -1, -1):
+                if executing_frame_seq is not None:
+                    exec_idx = next(
+                        (
+                            i
+                            for i, frame in enumerate(stack)
+                            if frame.frame_seq == executing_frame_seq
+                        ),
+                        len(stack) - 1,
+                    )
+                else:
+                    exec_idx = len(stack) - 1
+                for idx in range(exec_idx - 1, -1, -1):
                     candidate = stack[idx]
                     if isinstance(candidate, (ActionFrame, MoveFrame)):
                         stack[idx] = replace(candidate, cancelled=True)
@@ -225,17 +273,69 @@ def apply_ops(
                 state = replace(state, resolution_stack=tuple(stack))
             case EmitEventOp():
                 events.append(op.event)
-            case UpdateActivationsOp():
+            case AdjustActivationsOp():
                 require_entity(state, op.entity_id)
-                acts = dict(state.activations_remaining)
-                cur = acts.get(op.entity_id, 0)
-                if op.set_to is not None:
-                    acts[op.entity_id] = max(0, op.set_to)
-                elif op.delta is not None:
-                    acts[op.entity_id] = max(0, cur + op.delta)
-                state = replace(state, activations_remaining=freeze_map(acts))
+                cur = state.activations_remaining.get(op.entity_id, 0)
+                new_acts = frozendict(
+                    {**state.activations_remaining, op.entity_id: max(0, cur + op.delta)}
+                )
+                state = replace(state, activations_remaining=new_acts)
+            case SetActivationsOp():
+                require_entity(state, op.entity_id)
+                new_acts = frozendict(
+                    {**state.activations_remaining, op.entity_id: max(0, op.count)}
+                )
+                state = replace(state, activations_remaining=new_acts)
             case SetNextTeamOp():
                 state = replace(state, next_team=op.team)
+            case InterruptTurnOp():
+                if ctx is None:
+                    raise RuntimeError("InterruptTurnOp requires EngineContext")
+                if state.active_turn is None:
+                    raise EngineError(
+                        "InterruptTurnOp requires an active turn to pause"
+                    )
+                paused = PausedTurn(
+                    turn=state.active_turn,
+                    saved_stack=state.resolution_stack,
+                )
+                state = replace(
+                    state,
+                    paused_turns=(*state.paused_turns, paused),
+                    resolution_stack=(),
+                    pending_prompt=None,
+                    active_turn=None,
+                    phase=CombatPhase.AWAITING_TURN,
+                )
+                state, turn_events = begin_turn(
+                    state, op.actor_id, op.consume_activation, True, ctx
+                )
+                events.extend(turn_events)
+            case EndTurnOp():
+                if state.active_turn is not None:
+                    active_actors = frozenset(state.active_turn.actor_ids)
+                    new_stack = tuple(
+                        replace(frame, cancelled=True)
+                        if (
+                            (
+                                isinstance(frame, ActionFrame)
+                                and frame.stage != ActionStage.AFTER
+                                and frame.actor_id in active_actors
+                            )
+                            or (
+                                isinstance(frame, MoveFrame)
+                                and frame.stage != MoveStage.AFTER
+                                and frame.actor_id in active_actors
+                            )
+                        )
+                        else frame
+                        for frame in state.resolution_stack
+                    )
+                    state = replace(
+                        state,
+                        active_turn=replace(state.active_turn, phase=TurnPhase.END),
+                        resolution_stack=new_stack,
+                    )
             case TransformStateOp():
                 state = op.fn(state)
             case _:

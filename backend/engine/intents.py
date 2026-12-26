@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Literal
+from enum import StrEnum
+
+from frozendict import frozendict
 
 from backend.engine.models import (
     ActionCost,
@@ -20,7 +22,6 @@ from backend.engine.models import (
     TeamId,
     TriggerTiming,
     TurnId,
-    freeze_map,
 )
 
 
@@ -45,7 +46,7 @@ class EndCombatIntent:
 
 @dataclass(frozen=True, slots=True)
 class SelectTurnIntent:
-    actor_ids: tuple[EntityId, ...]
+    actor_id: EntityId
     consume_activation: bool = True
     bypass_schedule: bool = False
 
@@ -55,8 +56,8 @@ class UseActionIntent:
     actor_id: EntityId
     action_id: ActionId
     target_ids: tuple[EntityId, ...] = ()
-    payload: Mapping[str, object] = field(default_factory=freeze_map)
-    roll_overrides: Mapping[str, tuple[int, ...]] = field(default_factory=freeze_map)
+    payload: Mapping[str, object] = field(default_factory=frozendict)
+    roll_overrides: Mapping[str, tuple[int, ...]] = field(default_factory=frozendict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,26 +77,26 @@ class RespondPromptIntent:
     prompt_id: PromptId
     choice_id: str
     actor_id: EntityId | None = None
-    payload: Mapping[str, object] = field(default_factory=freeze_map)
-    roll_overrides: Mapping[str, tuple[int, ...]] = field(default_factory=freeze_map)
+    as_gm: bool = False
+    payload: Mapping[str, object] = field(default_factory=frozendict)
+    roll_overrides: Mapping[str, tuple[int, ...]] = field(default_factory=frozendict)
 
 
-type GMOverrideOp = Literal[
-    "set_resource",
-    "add_effect",
-    "remove_effect",
-    "set_activations",
-    "set_next_team",
-    "force_end_turn",
-    "custom_note",
-]
+class GMOverrideOp(StrEnum):
+    SET_RESOURCE = "set_resource"
+    ADD_EFFECT = "add_effect"
+    REMOVE_EFFECT = "remove_effect"
+    SET_ACTIVATIONS = "set_activations"
+    SET_NEXT_TEAM = "set_next_team"
+    FORCE_END_TURN = "force_end_turn"
+    CUSTOM_NOTE = "custom_note"
 
 
 @dataclass(frozen=True, slots=True)
 class GMOverrideIntent:
     operation: GMOverrideOp
     target_entity_id: EntityId | None = None
-    payload: Mapping[str, object] = field(default_factory=freeze_map)
+    payload: Mapping[str, object] = field(default_factory=frozendict)
     note: str = ""
 
 
@@ -234,7 +235,7 @@ class PromptResolvedEvent:
 
 @dataclass(frozen=True, slots=True)
 class GMOverrideEvent:
-    operation: str
+    operation: GMOverrideOp
     target_entity_id: EntityId | None = None
     note: str = ""
 
@@ -314,10 +315,15 @@ class EmitEventOp:
 
 
 @dataclass(frozen=True, slots=True)
-class UpdateActivationsOp:
+class AdjustActivationsOp:
     entity_id: EntityId
-    delta: int | None = None
-    set_to: int | None = None
+    delta: int
+
+
+@dataclass(frozen=True, slots=True)
+class SetActivationsOp:
+    entity_id: EntityId
+    count: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,7 +332,24 @@ class SetNextTeamOp:
 
 
 @dataclass(frozen=True, slots=True)
+class InterruptTurnOp:
+    actor_id: EntityId
+    consume_activation: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class EndTurnOp:
+    reason: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class TransformStateOp:
+    """Last-resort escape hatch for arbitrary CombatState transforms.
+
+    Prefer structured EngineOp variants whenever possible; arbitrary state
+    transforms bypass standard event emission and op-level auditability.
+    """
+
     fn: Callable[[CombatState], CombatState]
 
 
@@ -338,8 +361,11 @@ type EngineOp = (
     | PushFrameOp
     | CancelParentFrameOp
     | EmitEventOp
-    | UpdateActivationsOp
+    | AdjustActivationsOp
+    | SetActivationsOp
     | SetNextTeamOp
+    | InterruptTurnOp
+    | EndTurnOp
     | TransformStateOp
 )
 

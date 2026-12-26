@@ -3,23 +3,25 @@ from __future__ import annotations
 from dataclasses import fields, replace
 from typing import assert_never
 
+from frozendict import frozendict
+
 from backend.engine.intents import (
     ApplyEffectOp,
     EngineError,
+    GameEvent,
     GMOverrideEvent,
     GMOverrideIntent,
-    GameEvent,
+    GMOverrideOp,
     PatchResourcesOp,
     RemoveEffectOp,
+    SetActivationsOp,
     SetNextTeamOp,
-    UpdateActivationsOp,
 )
 from backend.engine.models import (
     ActiveEffect,
     CombatState,
     EntityResources,
     TurnPhase,
-    freeze_map,
 )
 from backend.engine.ops import apply_ops
 from backend.engine.registry import EngineContext
@@ -38,7 +40,7 @@ def handle_gm_override(
 ) -> CombatState:
     op = intent.operation
     match op:
-        case "set_resource":
+        case GMOverrideOp.SET_RESOURCE:
             if intent.target_entity_id is None:
                 raise EngineError("set_resource requires target_entity_id")
             updates: dict[str, int] = {}
@@ -52,10 +54,11 @@ def handle_gm_override(
                 updates[k] = v
             state = apply_ops(
                 state,
-                (PatchResourcesOp(intent.target_entity_id, freeze_map(updates)),),
+                (PatchResourcesOp(intent.target_entity_id, frozendict(updates)),),
                 events,
+                ctx=ctx,
             )
-        case "add_effect":
+        case GMOverrideOp.ADD_EFFECT:
             if intent.target_entity_id is None:
                 raise EngineError("add_effect requires target_entity_id")
             effect = intent.payload.get("effect")
@@ -65,8 +68,9 @@ def handle_gm_override(
                 state,
                 (ApplyEffectOp(intent.target_entity_id, effect),),
                 events,
+                ctx=ctx,
             )
-        case "remove_effect":
+        case GMOverrideOp.REMOVE_EFFECT:
             if intent.target_entity_id is None:
                 raise EngineError("remove_effect requires target_entity_id")
             effect_id = intent.payload.get("effect_id")
@@ -80,8 +84,9 @@ def handle_gm_override(
                     ),
                 ),
                 events,
+                ctx=ctx,
             )
-        case "set_activations":
+        case GMOverrideOp.SET_ACTIVATIONS:
             if intent.target_entity_id is None:
                 raise EngineError("set_activations requires target_entity_id")
             count = intent.payload.get("count")
@@ -89,23 +94,28 @@ def handle_gm_override(
                 raise EngineError("set_activations requires int payload['count']")
             state = apply_ops(
                 state,
-                (UpdateActivationsOp(intent.target_entity_id, set_to=count),),
+                (SetActivationsOp(intent.target_entity_id, count),),
                 events,
+                ctx=ctx,
             )
-        case "set_next_team":
+        case GMOverrideOp.SET_NEXT_TEAM:
             team = intent.payload.get("team")
             if team is not None and (not isinstance(team, int) or isinstance(team, bool)):
                 raise EngineError("set_next_team requires int or None payload['team']")
-            state = apply_ops(state, (SetNextTeamOp(team),), events)
-        case "force_end_turn":
+            state = apply_ops(state, (SetNextTeamOp(team),), events, ctx=ctx)
+        case GMOverrideOp.FORCE_END_TURN:
             state = replace(state, resolution_stack=(), pending_prompt=None)
             if state.active_turn is not None:
                 state = replace(
                     state,
-                    active_turn=replace(state.active_turn, phase=TurnPhase.END),
+                    active_turn=replace(
+                        state.active_turn,
+                        phase=TurnPhase.END,
+                        turn_end_dispatched=True,
+                    ),
                 )
-                state = drain_stack(state, ctx, events)
-        case "custom_note":
+            state = drain_stack(state, ctx, events)
+        case GMOverrideOp.CUSTOM_NOTE:
             pass
         case _:
             assert_never(op)

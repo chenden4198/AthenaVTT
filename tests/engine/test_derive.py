@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import unittest
 
+from frozendict import frozendict
+
 from backend.engine import (
     ActionCost,
     ActionDefinition,
@@ -22,6 +24,7 @@ from backend.engine import (
     ModStage,
     MountSlot,
     MountType,
+    ReactionGrant,
     StatModifier,
     SystemProfile,
     TurnBudget,
@@ -34,7 +37,6 @@ from backend.engine import (
     derive_legal_actions,
     derive_stats,
     derive_turn_budget,
-    freeze_map,
 )
 from tests.engine.helpers import make_entity, make_stats
 
@@ -44,21 +46,23 @@ def _noop_handler(state, actor_id, payload, ctx):
 
 
 class TestDerive(unittest.TestCase):
-    def _make_state(self, entity: CombatEntity, spent: TurnSpent | None = None) -> CombatState:
+    def _make_state(
+        self, entity: CombatEntity, spent: TurnSpent | None = None
+    ) -> CombatState:
         active_turn = None
         if spent is not None:
             active_turn = ActiveTurn(
                 turn_id="r1_t1",
                 round_number=1,
                 actor_ids=(entity.id,),
-                spent_by_actor=freeze_map({entity.id: spent}),
+                spent_by_actor=frozendict({entity.id: spent}),
             )
         return CombatState(
             combat_id="c1",
             round_number=1,
             phase=CombatPhase.IN_TURN if active_turn else CombatPhase.AWAITING_TURN,
             active_turn=active_turn,
-            entities=freeze_map({entity.id: entity}),
+            entities=frozendict({entity.id: entity}),
         )
 
     def test_stat_modifier_stages_and_armor_cap(self) -> None:
@@ -68,10 +72,10 @@ class TestDerive(unittest.TestCase):
             stat_modifiers=(
                 StatModifier("hp_max", ModStage.ADD, 4),
                 StatModifier("hp_max", ModStage.MULTIPLY, 1.5),  # (10+4)*1.5 = 21
-                StatModifier("speed", ModStage.MULTIPLY, 0.5),   # 5 * 0.5 = 2.5 -> ceil 3
-                StatModifier("speed", ModStage.ADD, 1),          # (5 + 1) * 0.5 = 3
+                StatModifier("speed", ModStage.MULTIPLY, 0.5),  # (5+1)*0.5 = 3
+                StatModifier("speed", ModStage.ADD, 1),
                 StatModifier("evasion", ModStage.CAP, 10),
-                StatModifier("armor", ModStage.ADD, 10),         # capped at 4
+                StatModifier("armor", ModStage.ADD, 10),  # capped at 4
                 StatModifier("edef", ModStage.OVERRIDE, 5, priority=1),
                 StatModifier("edef", ModStage.OVERRIDE, 14, priority=2),
             ),
@@ -114,7 +118,9 @@ class TestDerive(unittest.TestCase):
         self.assertEqual(stats.armor, 1)
 
     def test_equipment_profiles_and_weapon_registry(self) -> None:
-        mount = MountSlot(mount_id="m_heavy", slot_type=MountType.HEAVY, weapon_ids=("w1",))
+        mount = MountSlot(
+            mount_id="m_heavy", slot_type=MountType.HEAVY, weapon_ids=("w1",)
+        )
         self.assertEqual(mount.slot_type, MountType.HEAVY)
         dmg = DamageSpec(
             damage_type=DamageType.KINETIC,
@@ -137,8 +143,13 @@ class TestDerive(unittest.TestCase):
             weapon_type=WeaponType.RIFLE,
             attack_kind=AttackKind.RANGED,
         )
-        default_fn = lambda s, a, w, t, p, c: ()
-        custom_fn = lambda s, a, w, t, p, c: ()
+
+        def default_fn(s, a, w, t, p, c):
+            return ()
+
+        def custom_fn(s, a, w, t, p, c):
+            return ()
+
         weapons = WeaponRegistry(default_handler=default_fn)
         weapons.register("custom_cannon", custom_fn)
         self.assertIs(weapons.resolve(custom_weapon), custom_fn)
@@ -167,9 +178,11 @@ class TestDerive(unittest.TestCase):
         )
         ctx = EngineContext(hooks=hooks)
         flags = derive_flags(self._make_state(entity), "m1", ctx)
-        self.assertEqual(flags, frozenset({"mech", "impaired", "exposed", "hook_flag"}))
+        self.assertEqual(
+            flags, frozenset({"mech", "impaired", "exposed", "hook_flag"})
+        )
 
-    def test_budget_and_legal_actions(self) -> None:
+    def test_budget_and_legal_actions_excludes_reactions(self) -> None:
         actions = ActionRegistry()
         for aid, cost, dup in (
             ("skirmish", ActionCost.QUICK, False),
@@ -179,9 +192,15 @@ class TestDerive(unittest.TestCase):
             ("overcharge", ActionCost.OVERCHARGE, False),
             ("free_ping", ActionCost.FREE, False),
             ("dup_quick", ActionCost.QUICK, True),
+            ("overwatch", ActionCost.REACTION, False),
         ):
             actions.register(
-                ActionDefinition(action_id=aid, cost=cost, handler=_noop_handler, allow_duplicate=dup)
+                ActionDefinition(
+                    action_id=aid,
+                    cost=cost,
+                    handler=_noop_handler,
+                    allow_duplicate=dup,
+                )
             )
 
         grants = (
@@ -192,6 +211,7 @@ class TestDerive(unittest.TestCase):
             ActionGrant("overcharge", "Overcharge", ActionCost.OVERCHARGE),
             ActionGrant("free_ping", "Free Ping", ActionCost.FREE),
             ActionGrant("dup_quick", "Dup Quick", ActionCost.QUICK),
+            ActionGrant("overwatch", "Overwatch (stray)", ActionCost.REACTION),
         )
         entity = make_entity(
             "m1",
@@ -199,23 +219,37 @@ class TestDerive(unittest.TestCase):
             team=1,
             base_stats=make_stats(speed=6),
             granted_actions=grants,
+            granted_reactions=(ReactionGrant("overwatch", "Overwatch"),),
         )
         ctx = EngineContext(actions=actions)
 
-        # Fresh turn: everything legal
+        # Fresh turn: everything except REACTION is legal
         state0 = self._make_state(entity, TurnSpent())
         budget0 = derive_turn_budget(state0, "m1", ctx)
         self.assertEqual(budget0.move_spaces, 6)
         legal0 = {g.action_id for g in derive_legal_actions(state0, "m1", ctx)}
         self.assertEqual(
             legal0,
-            {"skirmish", "boost", "barrage", "protocol_x", "overcharge", "free_ping", "dup_quick"},
+            {
+                "skirmish",
+                "boost",
+                "barrage",
+                "protocol_x",
+                "overcharge",
+                "free_ping",
+                "dup_quick",
+            },
         )
+        self.assertNotIn("overwatch", legal0)
 
-        # After 1 quick (skirmish): full blocked, protocol blocked, duplicate skirmish blocked, boost & dup_quick allowed
+        # After 1 quick (skirmish): full blocked, protocol blocked, dup skirmish blocked
         state1 = self._make_state(
             entity,
-            TurnSpent(quick_actions=1, actions_used=("skirmish",), has_acted_or_moved=True),
+            TurnSpent(
+                quick_actions=1,
+                actions_used=("skirmish",),
+                has_acted_or_moved=True,
+            ),
         )
         legal1 = {g.action_id for g in derive_legal_actions(state1, "m1", ctx)}
         self.assertNotIn("barrage", legal1)
@@ -228,7 +262,11 @@ class TestDerive(unittest.TestCase):
         # After 1 full action: quick and full blocked, overcharge/free still allowed
         state2 = self._make_state(
             entity,
-            TurnSpent(full_actions=1, actions_used=("barrage",), has_acted_or_moved=True),
+            TurnSpent(
+                full_actions=1,
+                actions_used=("barrage",),
+                has_acted_or_moved=True,
+            ),
         )
         legal2 = {g.action_id for g in derive_legal_actions(state2, "m1", ctx)}
         self.assertEqual(legal2, {"overcharge", "free_ping"})
@@ -248,11 +286,13 @@ class TestDerive(unittest.TestCase):
         )
         legal_blocked = {
             g.action_id
-            for g in derive_legal_actions(state2, "m1", EngineContext(actions=actions, hooks=hooks))
+            for g in derive_legal_actions(
+                state2, "m1", EngineContext(actions=actions, hooks=hooks)
+            )
         }
         self.assertEqual(legal_blocked, {"free_ping"})
 
-        # quick_actions=0, full_actions=1 must block QUICK actions while allowing FULL
+        # quick_actions=0, full_actions=1 blocks QUICK while allowing FULL
         hooks_no_quick = HookRegistry()
         hooks_no_quick.register_budget_modifier(
             lambda s, eid, b, c: TurnBudget(
@@ -266,26 +306,16 @@ class TestDerive(unittest.TestCase):
         )
         legal_no_quick = {
             g.action_id
-            for g in derive_legal_actions(state0, "m1", EngineContext(actions=actions, hooks=hooks_no_quick))
+            for g in derive_legal_actions(
+                state0,
+                "m1",
+                EngineContext(actions=actions, hooks=hooks_no_quick),
+            )
         }
         self.assertNotIn("skirmish", legal_no_quick)
         self.assertNotIn("boost", legal_no_quick)
         self.assertNotIn("dup_quick", legal_no_quick)
         self.assertIn("barrage", legal_no_quick)
-
-        # Reaction is not treated as allow_duplicate in derive_legal_actions
-        react_entity = make_entity(
-            "m2",
-            granted_actions=(ActionGrant("overwatch", "Overwatch", ActionCost.REACTION),),
-        )
-        state_used_react = self._make_state(
-            react_entity, TurnSpent(actions_used=("overwatch",))
-        )
-        legal_react = {
-            g.action_id
-            for g in derive_legal_actions(state_used_react, "m2", EngineContext())
-        }
-        self.assertNotIn("overwatch", legal_react)
 
 
 if __name__ == "__main__":

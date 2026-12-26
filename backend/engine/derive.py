@@ -3,9 +3,11 @@ from __future__ import annotations
 import math
 from dataclasses import fields, replace
 
+from backend.engine.intents import EngineError
 from backend.engine.models import (
     ActionCost,
     ActionGrant,
+    CombatEntity,
     CombatState,
     EntityId,
     EntityStats,
@@ -14,16 +16,22 @@ from backend.engine.models import (
     TurnBudget,
     TurnSpent,
 )
-from backend.engine.ops import require_entity
 from backend.engine.registry import EngineContext
 
 _STAT_FIELDS: frozenset[str] = frozenset(f.name for f in fields(EntityStats))
 
 
+def _require_entity(state: CombatState, entity_id: EntityId) -> CombatEntity:
+    entity = state.entities.get(entity_id)
+    if entity is None:
+        raise EngineError(f"Unknown entity '{entity_id}'")
+    return entity
+
+
 def derive_flags(
     state: CombatState, entity_id: EntityId, ctx: EngineContext
 ) -> frozenset[str]:
-    entity = require_entity(state, entity_id)
+    entity = _require_entity(state, entity_id)
     flags = set(entity.flags)
     for effect in entity.active_effects:
         flags |= effect.add_flags
@@ -37,7 +45,7 @@ def derive_flags(
 def derive_stats(
     state: CombatState, entity_id: EntityId, ctx: EngineContext
 ) -> EntityStats:
-    entity = require_entity(state, entity_id)
+    entity = _require_entity(state, entity_id)
 
     mods_by_stat: dict[str, list[StatModifier]] = {}
     for system in entity.systems:
@@ -112,7 +120,6 @@ def _has_action_budget(
     grant: ActionGrant,
     budget: TurnBudget,
     spent: TurnSpent,
-    reactions_used_this_turn: int,
 ) -> bool:
     if grant.action_id in budget.blocked_actions:
         return False
@@ -141,7 +148,7 @@ def _has_action_budget(
         case ActionCost.OVERCHARGE:
             return spent.overcharges_used < budget.overcharges_per_turn
         case ActionCost.REACTION:
-            return reactions_used_this_turn < budget.reactions_per_turn
+            return False
         case ActionCost.FREE:
             return True
 
@@ -149,7 +156,7 @@ def _has_action_budget(
 def derive_legal_actions(
     state: CombatState, entity_id: EntityId, ctx: EngineContext
 ) -> tuple[ActionGrant, ...]:
-    entity = require_entity(state, entity_id)
+    entity = _require_entity(state, entity_id)
     if entity.destroyed:
         return ()
 
@@ -165,9 +172,7 @@ def derive_legal_actions(
         if grant.uses_remaining is not None and grant.uses_remaining <= 0:
             continue
 
-        if not _has_action_budget(
-            grant, budget, spent, entity.reactions_used_this_turn
-        ):
+        if not _has_action_budget(grant, budget, spent):
             continue
 
         defn = ctx.actions.get(grant.action_id)
@@ -178,9 +183,12 @@ def derive_legal_actions(
         if not allow_dup and grant.action_id in spent.actions_used:
             continue
 
-        if defn is not None and defn.legality_predicate is not None:
-            if not defn.legality_predicate(state, entity_id, ctx):
-                continue
+        if (
+            defn is not None
+            and defn.legality_predicate is not None
+            and not defn.legality_predicate(state, entity_id, ctx)
+        ):
+            continue
 
         if not all(
             hook(state, entity_id, grant, ctx) for hook in ctx.hooks.action_filters

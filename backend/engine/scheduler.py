@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from frozendict import frozendict
+
 from backend.engine.intents import (
     EffectExpiredEvent,
     EngineError,
@@ -24,7 +26,6 @@ from backend.engine.models import (
     TeamId,
     TurnPhase,
     TurnSpent,
-    freeze_map,
 )
 from backend.engine.registry import EngineContext
 
@@ -69,9 +70,7 @@ def eligible_next_actors(
     living_with_acts = [
         entity
         for entity in state.entities.values()
-        if not entity.destroyed
-        and entity.kind == EntityKind.CHARACTER
-        and entity.team is not None
+        if has_independent_turn(entity)
         and state.activations_remaining.get(entity.id, 0) > 0
     ]
     if not living_with_acts:
@@ -96,17 +95,17 @@ def init_round(
     starting_team: TeamId | None = None,
 ) -> CombatState:
     activations = {
-        eid: entity.activations_per_round
-        for eid, entity in state.entities.items()
+        entity_id: entity.activations_per_round
+        for entity_id, entity in state.entities.items()
         if has_independent_turn(entity)
     }
     if starting_team is None:
         active_teams = tuple(
             sorted(
                 {
-                    state.entities[eid].team
-                    for eid in activations
-                    if state.entities[eid].team is not None
+                    team
+                    for entity_id in activations
+                    if (team := state.entities[entity_id].team) is not None
                 }
             )
         )
@@ -117,7 +116,7 @@ def init_round(
         round_number=round_number,
         phase=CombatPhase.AWAITING_TURN,
         next_team=starting_team,
-        activations_remaining=freeze_map(activations),
+        activations_remaining=frozendict(activations),
         active_turn=None,
     )
 
@@ -188,9 +187,31 @@ def _tick_end_of_turn_effects(
     return replace(entity, active_effects=tuple(kept)), tuple(events)
 
 
+def _resolve_co_actors(
+    state: CombatState, primary_id: EntityId, ctx: EngineContext
+) -> tuple[EntityId, ...]:
+    co_actors: list[EntityId] = []
+    seen: set[EntityId] = {primary_id}
+    for hook in ctx.hooks.resolve_turn_co_actors:
+        for co_id in hook(state, primary_id, ctx):
+            if co_id in seen:
+                continue
+            co_entity = state.entities.get(co_id)
+            if (
+                co_entity is None
+                or co_entity.destroyed
+                or co_entity.kind != EntityKind.CHARACTER
+                or co_entity.subtype == EntitySubtype.DRONE
+            ):
+                continue
+            seen.add(co_id)
+            co_actors.append(co_id)
+    return tuple(co_actors)
+
+
 def begin_turn(
     state: CombatState,
-    actor_ids: tuple[EntityId, ...],
+    actor_id: EntityId,
     consume_activation: bool,
     bypass_schedule: bool,
     ctx: EngineContext,
@@ -199,63 +220,59 @@ def begin_turn(
         raise EngineError(
             f"Cannot select turn while combat phase is {state.phase}"
         )
-    if not actor_ids:
-        raise EngineError("SelectTurnIntent requires at least one actor_id")
-    if len(set(actor_ids)) != len(actor_ids):
+
+    entity = state.entities.get(actor_id)
+    if entity is None:
+        raise EngineError(f"Unknown entity '{actor_id}'")
+    if not has_independent_turn(entity):
         raise EngineError(
-            f"SelectTurnIntent contains duplicate actor_ids: {actor_ids}"
+            f"Entity '{actor_id}' ({entity.subtype}) cannot take an independent turn"
         )
 
-    for aid in actor_ids:
-        entity = state.entities.get(aid)
-        if entity is None:
-            raise EngineError(f"Unknown entity '{aid}'")
-        if entity.destroyed:
-            raise EngineError(f"Destroyed entity '{aid}' cannot take a turn")
-        if entity.kind != EntityKind.CHARACTER:
-            raise EngineError(
-                f"Non-character entity '{aid}' ({entity.subtype}) cannot take a turn"
-            )
-
-    primary_id = actor_ids[0]
     if not bypass_schedule:
         eligible = eligible_next_actors(state, ctx)
-        if primary_id not in eligible:
+        if actor_id not in eligible:
             raise EngineError(
-                f"Entity '{primary_id}' is not eligible next actor ({eligible})"
+                f"Entity '{actor_id}' is not eligible next actor ({eligible})"
             )
 
     activations = dict(state.activations_remaining)
     if consume_activation:
-        if not bypass_schedule and activations.get(primary_id, 0) <= 0:
+        rem = activations.get(actor_id, 0)
+        if rem <= 0:
             raise EngineError(
-                f"Entity '{primary_id}' has no activations remaining"
+                f"Entity '{actor_id}' has no activations remaining"
             )
-        for aid in actor_ids:
-            rem = activations.get(aid, 0)
-            if rem > 0:
-                activations[aid] = rem - 1
+        activations[actor_id] = rem - 1
+
+    co_actors = _resolve_co_actors(state, actor_id, ctx)
+    actor_ids = (actor_id, *co_actors)
 
     turn_counter = state.turn_counter + 1
     turn_id = f"r{state.round_number}_t{turn_counter}"
-    actor_set = set(actor_ids)
 
     events: list[GameEvent] = []
-    new_entities: dict[EntityId, CombatEntity] = {}
-    for eid, entity in state.entities.items():
-        updated = replace(entity, reactions_used_this_turn=0)
-        if eid in actor_set:
-            updated = replace(updated, reaction_uses_since_last_turn=freeze_map())
-            updated, exp_events = _tick_start_of_turn_effects(updated, turn_id)
-            events.extend(exp_events)
-        new_entities[eid] = updated
+    new_entities = dict(state.entities)
+    for entity_id in actor_ids:
+        ent = new_entities.get(entity_id)
+        if ent is None:
+            continue
+        reset_reactions = tuple(
+            replace(grant, uses_since_last_turn=0)
+            for grant in ent.granted_reactions
+        )
+        updated = replace(ent, granted_reactions=reset_reactions)
+        updated, exp_events = _tick_start_of_turn_effects(updated, turn_id)
+        events.extend(exp_events)
+        new_entities[entity_id] = updated
 
     active_turn = ActiveTurn(
         turn_id=turn_id,
         round_number=state.round_number,
         actor_ids=actor_ids,
         phase=TurnPhase.START,
-        spent_by_actor=freeze_map({aid: TurnSpent() for aid in actor_ids}),
+        spent_by_actor=frozendict({turn_actor_id: TurnSpent() for turn_actor_id in actor_ids}),
+        turn_start_dispatched=False,
     )
 
     events.append(
@@ -270,9 +287,9 @@ def begin_turn(
         state,
         phase=CombatPhase.IN_TURN,
         turn_counter=turn_counter,
-        activations_remaining=freeze_map(activations),
+        activations_remaining=frozendict(activations),
         active_turn=active_turn,
-        entities=freeze_map(new_entities),
+        entities=frozendict(new_entities),
     )
     return next_state, tuple(events)
 
@@ -286,16 +303,13 @@ def finish_turn(
 
     events: list[GameEvent] = []
     new_entities = dict(state.entities)
-    for aid in turn.actor_ids:
-        entity = new_entities.get(aid)
+    for actor_id in turn.actor_ids:
+        entity = new_entities.get(actor_id)
         if entity is None:
             continue
         updated, exp_events = _tick_end_of_turn_effects(entity, turn.turn_id)
-        new_entities[aid] = updated
+        new_entities[actor_id] = updated
         events.extend(exp_events)
-
-    primary_actor = new_entities[turn.actor_ids[0]]
-    last_turn_team = primary_actor.team
 
     events.append(
         TurnEndedEvent(
@@ -305,18 +319,33 @@ def finish_turn(
         )
     )
 
+    if state.paused_turns:
+        resumed = state.paused_turns[-1]
+        return (
+            replace(
+                state,
+                entities=frozendict(new_entities),
+                active_turn=resumed.turn,
+                paused_turns=state.paused_turns[:-1],
+                resolution_stack=resumed.saved_stack,
+                phase=CombatPhase.IN_TURN,
+            ),
+            tuple(events),
+        )
+
+    primary_actor = new_entities[turn.actor_ids[0]]
+    last_turn_team = primary_actor.team
+
     remaining_entities = [
         entity
-        for eid, entity in new_entities.items()
-        if not entity.destroyed
-        and entity.kind == EntityKind.CHARACTER
-        and entity.team is not None
-        and state.activations_remaining.get(eid, 0) > 0
+        for entity_id, entity in new_entities.items()
+        if has_independent_turn(entity)
+        and state.activations_remaining.get(entity_id, 0) > 0
     ]
 
     base_next = replace(
         state,
-        entities=freeze_map(new_entities),
+        entities=frozendict(new_entities),
         last_turn_team=last_turn_team,
         active_turn=None,
     )
@@ -365,13 +394,3 @@ def advance_to_next_round(
         ),
     )
     return rolled_state, events
-
-
-def finish_turn_and_advance(
-    state: CombatState,
-) -> tuple[CombatState, tuple[GameEvent, ...]]:
-    next_state, events = finish_turn(state)
-    if next_state.phase == CombatPhase.ROUND_END:
-        rolled_state, round_events = advance_to_next_round(next_state)
-        return rolled_state, (*events, *round_events)
-    return next_state, events

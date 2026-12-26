@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import assert_never
+
+from frozendict import frozendict
 
 from backend.engine.derive import derive_turn_budget
 from backend.engine.intents import (
     ActionCompletedEvent,
     ActionStartedEvent,
+    CombatEndedEvent,
     GameEvent,
     MoveCompletedEvent,
     MoveStepEvent,
@@ -17,21 +20,22 @@ from backend.engine.intents import (
 from backend.engine.models import (
     ActionCost,
     ActionFrame,
-    ActionGrant,
+    ActionStage,
     ChoiceFrame,
     CombatPhase,
     CombatState,
     EntityId,
     MoveFrame,
+    MoveStage,
     PendingPrompt,
     PromptKind,
     PromptOption,
-    ReactionWindowFrame,
+    ReactionGrant,
+    TimingWindowFrame,
     TriggerEntry,
-    TriggerQueueFrame,
     TriggerTiming,
     TurnPhase,
-    freeze_map,
+    TurnSpent,
 )
 from backend.engine.ops import (
     alloc_seq,
@@ -48,31 +52,12 @@ from backend.engine.registry import EngineContext
 from backend.engine.scheduler import advance_to_next_round, finish_turn
 
 
-def maybe_push_triggers(
-    state: CombatState,
-    timing: TriggerTiming,
-    payload: Mapping[str, object],
-    ctx: EngineContext,
-) -> CombatState:
-    frozen = freeze_map(payload)
-    triggers = ctx.hooks.matching_triggers(state, timing, frozen, ctx)
-    if not triggers:
-        return state
-    seq, state = alloc_seq(state)
-    frame = TriggerQueueFrame(
-        frame_seq=seq,
-        timing=timing,
-        triggers=triggers,
-        payload=frozen,
-    )
-    return push_frame(state, frame)
-
-
-def _max_per_round_uses(grant: ActionGrant) -> int:
-    for tag in grant.tags:
-        if tag.name == "per_round" and isinstance(tag.value, int):
-            return tag.value
-    return 1
+@dataclass(frozen=True, slots=True)
+class _EligibleReaction:
+    reaction_key: str
+    entity_id: EntityId
+    entity_name: str
+    grant: ReactionGrant
 
 
 def _find_eligible_reactions(
@@ -80,34 +65,47 @@ def _find_eligible_reactions(
     timing: TriggerTiming,
     payload: Mapping[str, object],
     ctx: EngineContext,
-) -> tuple[PromptOption, ...]:
-    options: list[PromptOption] = []
+    *,
+    handled_keys: frozenset[str] = frozenset(),
+) -> tuple[_EligibleReaction, ...]:
+    eligible: list[_EligibleReaction] = []
     for entity in state.entities.values():
         if entity.destroyed:
             continue
         budget = derive_turn_budget(state, entity.id, ctx)
-        if entity.reactions_used_this_turn >= budget.reactions_per_turn:
+        reactions_used = (
+            state.active_turn.reactions_used_by_actor.get(entity.id, 0)
+            if state.active_turn is not None
+            else 0
+        )
+        if reactions_used >= budget.reactions_per_turn:
             continue
         if ActionCost.REACTION in budget.blocked_costs:
             continue
 
-        for grant in entity.granted_actions:
-            if grant.cost != ActionCost.REACTION:
+        for grant in entity.granted_reactions:
+            rkey = f"reaction:{entity.id}:{grant.grant_id}"
+            if rkey in handled_keys:
                 continue
             if grant.action_id in budget.blocked_actions:
                 continue
             if grant.uses_remaining is not None and grant.uses_remaining <= 0:
                 continue
-
-            max_per_round = _max_per_round_uses(grant)
-            used_since_last = entity.reaction_uses_since_last_turn.get(
-                grant.action_id, 0
-            )
-            if used_since_last >= max_per_round:
+            if (
+                grant.max_uses_per_round is not None
+                and grant.uses_since_last_turn >= grant.max_uses_per_round
+            ):
                 continue
 
             defn = ctx.actions.get(grant.action_id)
-            if defn is None or defn.reaction_timing != timing:
+            if defn is None:
+                continue
+            effective_timing = (
+                grant.trigger_timing
+                if grant.trigger_timing is not None
+                else defn.reaction_timing
+            )
+            if effective_timing != timing:
                 continue
             if defn.legality_predicate is not None and not defn.legality_predicate(
                 state, entity.id, ctx
@@ -123,34 +121,36 @@ def _find_eligible_reactions(
             ):
                 continue
 
-            options.append(
-                PromptOption(
-                    choice_id=f"{entity.id}:{grant.action_id}",
-                    label=f"{entity.name}: {grant.name}",
-                    actor_id=entity.id,
-                    action_id=grant.action_id,
+            eligible.append(
+                _EligibleReaction(
+                    reaction_key=rkey,
+                    entity_id=entity.id,
+                    entity_name=entity.name,
+                    grant=grant,
                 )
             )
-    return tuple(options)
+    return tuple(eligible)
 
 
-def maybe_push_reaction_window(
+def maybe_push_timing_window(
     state: CombatState,
     timing: TriggerTiming,
-    triggering_actor_id: EntityId | None,
     payload: Mapping[str, object],
     ctx: EngineContext,
+    *,
+    triggering_actor_id: EntityId | None = None,
 ) -> CombatState:
-    options = _find_eligible_reactions(state, timing, payload, ctx)
-    if not options:
+    frozen = frozendict(payload)
+    triggers = ctx.hooks.matching_triggers(state, timing, frozen, ctx)
+    reactions = _find_eligible_reactions(state, timing, frozen, ctx)
+    if not triggers and not reactions:
         return state
     seq, state = alloc_seq(state)
-    frame = ReactionWindowFrame(
+    frame = TimingWindowFrame(
         frame_seq=seq,
         timing=timing,
+        payload=frozen,
         triggering_actor_id=triggering_actor_id,
-        eligible_options=options,
-        payload=freeze_map(payload),
     )
     return push_frame(state, frame)
 
@@ -161,6 +161,8 @@ def execute_single_trigger(
     payload: Mapping[str, object],
     ctx: EngineContext,
     events: list[GameEvent],
+    *,
+    executing_frame_seq: int | None = None,
 ) -> CombatState:
     hook = ctx.hooks.get_trigger(trigger.hook_id)
     if hook is None:
@@ -175,26 +177,52 @@ def execute_single_trigger(
         )
     )
     ops = hook.handler(state, trigger, payload, ctx)
-    return apply_ops(state, ops, events)
+    return apply_ops(
+        state, ops, events, executing_frame_seq=executing_frame_seq, ctx=ctx
+    )
 
 
-def _select_trigger_bucket(
-    state: CombatState, triggers: tuple[TriggerEntry, ...]
-) -> tuple[tuple[TriggerEntry, ...], bool]:
-    max_priority = max(t.priority for t in triggers)
-    top_prio = [t for t in triggers if t.priority == max_priority]
+def _select_timing_bucket(
+    state: CombatState,
+    triggers: tuple[TriggerEntry, ...],
+    reactions: tuple[_EligibleReaction, ...],
+) -> tuple[tuple[TriggerEntry, ...], tuple[_EligibleReaction, ...], bool]:
     if state.active_turn is not None:
-        active_set = set(state.active_turn.actor_ids)
-        other = tuple(t for t in top_prio if t.source_entity_id not in active_set)
-        if other:
-            return other, True
-        return tuple(top_prio), False
-    return tuple(top_prio), True
+        active_set = frozenset(state.active_turn.actor_ids)
+        other_triggers = tuple(
+            t for t in triggers if t.source_entity_id not in active_set
+        )
+        other_reactions = tuple(
+            r for r in reactions if r.entity_id not in active_set
+        )
+        if other_triggers or other_reactions:
+            chosen_triggers = other_triggers
+            chosen_reactions = other_reactions
+            is_other_bucket = True
+        else:
+            chosen_triggers = triggers
+            chosen_reactions = reactions
+            is_other_bucket = False
+    else:
+        chosen_triggers = triggers
+        chosen_reactions = reactions
+        is_other_bucket = True
+
+    priorities = [t.priority for t in chosen_triggers]
+    if chosen_reactions:
+        priorities.append(0)
+    max_priority = max(priorities)
+
+    bucket_triggers = tuple(
+        t for t in chosen_triggers if t.priority == max_priority
+    )
+    bucket_reactions = chosen_reactions if max_priority == 0 else ()
+    return bucket_triggers, bucket_reactions, is_other_bucket
 
 
 def _open_prompt(
     state: CombatState,
-    frame: TriggerQueueFrame | ReactionWindowFrame | ChoiceFrame,
+    frame: TimingWindowFrame | ChoiceFrame,
     events: list[GameEvent],
     *,
     prompt_id: str,
@@ -218,78 +246,136 @@ def _open_prompt(
     )
     state = replace(state, pending_prompt=prompt)
     events.append(
-        PromptOpenedEvent(
-            prompt_id=prompt_id, kind=kind, title=title
-        )
+        PromptOpenedEvent(prompt_id=prompt_id, kind=kind, title=title)
     )
     return state, True
 
 
-def _step_trigger_queue(
+def _step_timing_window(
     state: CombatState,
-    frame: TriggerQueueFrame,
+    frame: TimingWindowFrame,
     ctx: EngineContext,
     events: list[GameEvent],
 ) -> tuple[CombatState, bool]:
-    if not frame.triggers:
+    resolved_set = frozenset(frame.resolved_trigger_ids)
+    triggers = tuple(
+        t
+        for t in ctx.hooks.matching_triggers(state, frame.timing, frame.payload, ctx)
+        if t.hook_id not in resolved_set
+    )
+    handled_set = frozenset(frame.handled_reaction_keys)
+    reactions = _find_eligible_reactions(
+        state, frame.timing, frame.payload, ctx, handled_keys=handled_set
+    )
+
+    if not triggers and not reactions:
         _, state = pop_frame(state)
         return state, False
 
-    bucket, is_other_bucket = _select_trigger_bucket(state, frame.triggers)
-    if len(bucket) == 1:
-        chosen = bucket[0]
-        idx = next(
-            i for i, t in enumerate(frame.triggers) if t.hook_id == chosen.hook_id
-        )
-        remaining = frame.triggers[:idx] + frame.triggers[idx + 1 :]
+    bucket_triggers, bucket_reactions, is_other_bucket = _select_timing_bucket(
+        state, triggers, reactions
+    )
+
+    if len(bucket_triggers) == 1 and not bucket_reactions:
+        chosen = bucket_triggers[0]
         state = replace_top_frame(
-            state, replace(frame, triggers=remaining, awaiting_prompt_id=None)
+            state,
+            replace(
+                frame,
+                resolved_trigger_ids=(*frame.resolved_trigger_ids, chosen.hook_id),
+                awaiting_prompt_id=None,
+            ),
         )
-        state = execute_single_trigger(state, chosen, frame.payload, ctx, events)
+        state = execute_single_trigger(
+            state,
+            chosen,
+            frame.payload,
+            ctx,
+            events,
+            executing_frame_seq=frame.frame_seq,
+        )
         return state, False
 
-    prompt_id = f"order_{frame.frame_seq}_{len(frame.triggers)}"
-    options = tuple(
+    if not bucket_reactions:
+        prompt_id = (
+            f"order_{frame.frame_seq}_{len(frame.resolved_trigger_ids)}_"
+            f"{len(frame.handled_reaction_keys)}"
+        )
+        options = tuple(
+            PromptOption(
+                choice_id=t.hook_id,
+                label=t.label or t.hook_id,
+                actor_id=t.source_entity_id,
+                payload=frozendict(
+                    {
+                        "entry_kind": "trigger",
+                        "hook_id": t.hook_id,
+                        "is_other_bucket": is_other_bucket,
+                    }
+                ),
+            )
+            for t in bucket_triggers
+        )
+        allowed = (
+            ()
+            if is_other_bucket or state.active_turn is None
+            else state.active_turn.actor_ids
+        )
+        return _open_prompt(
+            state,
+            frame,
+            events,
+            prompt_id=prompt_id,
+            kind=PromptKind.ORDER,
+            title=f"Choose trigger resolution order ({frame.timing})",
+            options=options,
+            allowed_actor_ids=allowed,
+            gm_only=is_other_bucket,
+        )
+
+    prompt_id = (
+        f"reaction_{frame.frame_seq}_{len(frame.resolved_trigger_ids)}_"
+        f"{len(frame.handled_reaction_keys)}"
+    )
+    reaction_options = tuple(
+        PromptOption(
+            choice_id=r.reaction_key,
+            label=f"{r.entity_name}: {r.grant.name}",
+            actor_id=r.entity_id,
+            action_id=r.grant.action_id,
+            payload=frozendict(
+                {
+                    "entry_kind": "reaction",
+                    "grant_id": r.grant.grant_id,
+                    "reaction_key": r.reaction_key,
+                }
+            ),
+        )
+        for r in bucket_reactions
+    )
+    trigger_options = tuple(
         PromptOption(
             choice_id=t.hook_id,
             label=t.label or t.hook_id,
             actor_id=t.source_entity_id,
+            payload=frozendict(
+                {
+                    "entry_kind": "trigger",
+                    "hook_id": t.hook_id,
+                    "is_other_bucket": is_other_bucket,
+                }
+            ),
         )
-        for t in bucket
+        for t in bucket_triggers
     )
-    allowed = (
-        ()
-        if is_other_bucket or state.active_turn is None
-        else state.active_turn.actor_ids
-    )
-    return _open_prompt(
-        state,
-        frame,
-        events,
-        prompt_id=prompt_id,
-        kind=PromptKind.ORDER,
-        title=f"Choose trigger resolution order ({frame.timing})",
-        options=options,
-        allowed_actor_ids=allowed,
-        gm_only=is_other_bucket,
-    )
-
-
-def _step_reaction_window(
-    state: CombatState,
-    frame: ReactionWindowFrame,
-    events: list[GameEvent],
-) -> tuple[CombatState, bool]:
-    prompt_id = f"reaction_{frame.frame_seq}"
     pass_option = PromptOption(choice_id="pass", label="Decline Reaction")
-    options = (*frame.eligible_options, pass_option)
-    allowed = tuple(
-        dict.fromkeys(
-            opt.actor_id
-            for opt in frame.eligible_options
-            if opt.actor_id is not None
-        )
-    )
+    options = (*reaction_options, *trigger_options, pass_option)
+
+    allowed_list: list[EntityId] = [r.entity_id for r in bucket_reactions]
+    if not is_other_bucket and state.active_turn is not None:
+        allowed_list.extend(state.active_turn.actor_ids)
+    allowed = tuple(dict.fromkeys(allowed_list))
+
     return _open_prompt(
         state,
         frame,
@@ -330,7 +416,7 @@ def _step_action_frame(
     events: list[GameEvent],
 ) -> CombatState:
     match frame.stage:
-        case "BEFORE":
+        case ActionStage.BEFORE:
             events.append(
                 ActionStartedEvent(
                     actor_id=frame.actor_id,
@@ -339,34 +425,59 @@ def _step_action_frame(
                     target_ids=frame.target_ids,
                 )
             )
-            state = replace_top_frame(state, replace(frame, stage="EXECUTE"))
+            state = replace_top_frame(
+                state, replace(frame, stage=ActionStage.EXECUTE)
+            )
             payload = {
                 "actor_id": frame.actor_id,
                 "action_id": frame.action_id,
                 "target_ids": frame.target_ids,
                 "cost": frame.cost,
             }
-            state = maybe_push_reaction_window(
-                state, TriggerTiming.BEFORE_ACTION, frame.actor_id, payload, ctx
-            )
-            return maybe_push_triggers(
-                state, TriggerTiming.BEFORE_ACTION, payload, ctx
+            return maybe_push_timing_window(
+                state,
+                TriggerTiming.BEFORE_ACTION,
+                payload,
+                ctx,
+                triggering_actor_id=frame.actor_id,
             )
 
-        case "EXECUTE":
-            state = replace_top_frame(state, replace(frame, stage="AFTER"))
-            if frame.cancelled:
+        case ActionStage.EXECUTE:
+            state = replace_top_frame(
+                state, replace(frame, stage=ActionStage.AFTER)
+            )
+            actor = require_entity(state, frame.actor_id)
+            budget = derive_turn_budget(state, frame.actor_id, ctx)
+            if (
+                frame.cancelled
+                or actor.destroyed
+                or frame.cost in budget.blocked_costs
+                or frame.action_id in budget.blocked_actions
+            ):
+                if not frame.cancelled:
+                    state = replace_top_frame(
+                        state,
+                        replace(frame, stage=ActionStage.AFTER, cancelled=True),
+                    )
                 return state
             defn = ctx.actions.require(frame.action_id)
-            exec_payload = {
-                **frame.payload,
-                "target_ids": frame.target_ids,
-                "cost": frame.cost,
-            }
+            exec_payload = frozendict(
+                {
+                    **frame.payload,
+                    "target_ids": frame.target_ids,
+                    "cost": frame.cost,
+                }
+            )
             ops = defn.handler(state, frame.actor_id, exec_payload, ctx)
-            return apply_ops(state, ops, events)
+            return apply_ops(
+                state,
+                ops,
+                events,
+                executing_frame_seq=frame.frame_seq,
+                ctx=ctx,
+            )
 
-        case "AFTER":
+        case ActionStage.AFTER:
             _, state = pop_frame(state)
             events.append(
                 ActionCompletedEvent(
@@ -375,32 +486,57 @@ def _step_action_frame(
                     cancelled=frame.cancelled,
                 )
             )
-            if not frame.cancelled:
+            if not frame.cancelled and not frame.is_reaction:
                 state = debit_action_grant_use(
-                    state, frame.actor_id, frame.action_id
+                    state,
+                    frame.actor_id,
+                    frame.action_id,
                 )
-                if not frame.is_reaction:
-                    state = debit_turn_spent(
-                        state,
-                        frame.actor_id,
-                        cost=frame.cost,
-                        action_id=frame.action_id,
-                    )
+                state = debit_turn_spent(
+                    state,
+                    frame.actor_id,
+                    cost=frame.cost,
+                    action_id=frame.action_id,
+                )
             payload = {
                 "actor_id": frame.actor_id,
                 "action_id": frame.action_id,
                 "target_ids": frame.target_ids,
                 "cancelled": frame.cancelled,
             }
-            state = maybe_push_reaction_window(
-                state, TriggerTiming.AFTER_ACTION, frame.actor_id, payload, ctx
-            )
-            return maybe_push_triggers(
-                state, TriggerTiming.AFTER_ACTION, payload, ctx
+            return maybe_push_timing_window(
+                state,
+                TriggerTiming.AFTER_ACTION,
+                payload,
+                ctx,
+                triggering_actor_id=frame.actor_id,
             )
 
         case _:
             assert_never(frame.stage)
+
+
+def _resolve_linked_movers(
+    state: CombatState, frame: MoveFrame, ctx: EngineContext
+) -> tuple[EntityId, ...]:
+    linked: list[EntityId] = []
+    seen: set[EntityId] = {frame.actor_id}
+    for existing_id in frame.linked_actor_ids:
+        if existing_id in seen:
+            continue
+        ent = state.entities.get(existing_id)
+        if ent is not None and not ent.destroyed:
+            seen.add(existing_id)
+            linked.append(existing_id)
+    for hook in ctx.hooks.linked_mover_hooks:
+        for linked_id in hook(state, frame.actor_id, ctx):
+            if linked_id in seen:
+                continue
+            ent = state.entities.get(linked_id)
+            if ent is not None and not ent.destroyed:
+                seen.add(linked_id)
+                linked.append(linked_id)
+    return tuple(linked)
 
 
 def _step_move_frame(
@@ -411,42 +547,69 @@ def _step_move_frame(
 ) -> CombatState:
     actor = require_entity(state, frame.actor_id)
     match frame.stage:
-        case "BEFORE":
-            state = replace_top_frame(state, replace(frame, stage="STEP"))
+        case MoveStage.BEFORE:
+            linked_ids = _resolve_linked_movers(state, frame, ctx)
+            state = replace_top_frame(
+                state,
+                replace(frame, stage=MoveStage.STEP),
+            )
             payload = {
                 "actor_id": frame.actor_id,
                 "path": frame.path,
                 "involuntary": frame.involuntary,
+                "linked_actor_ids": linked_ids,
             }
-            state = maybe_push_reaction_window(
+            return maybe_push_timing_window(
                 state,
                 TriggerTiming.BEFORE_MOVE_START,
-                frame.actor_id,
                 payload,
                 ctx,
-            )
-            return maybe_push_triggers(
-                state, TriggerTiming.BEFORE_MOVE_START, payload, ctx
+                triggering_actor_id=frame.actor_id,
             )
 
-        case "STEP":
-            if (
-                frame.cancelled
-                or actor.destroyed
-                or frame.step_index >= len(frame.path)
-            ):
-                return replace_top_frame(state, replace(frame, stage="AFTER"))
+        case MoveStage.STEP:
+            if frame.step_index >= len(frame.path):
+                return replace_top_frame(
+                    state, replace(frame, stage=MoveStage.AFTER)
+                )
+
+            budget = derive_turn_budget(state, frame.actor_id, ctx)
+            spent = (
+                state.active_turn.spent_by_actor.get(frame.actor_id, TurnSpent())
+                if state.active_turn is not None
+                else TurnSpent()
+            )
+            voluntary_blocked = not frame.involuntary and (
+                not budget.can_move
+                or budget.standard_moves <= 0
+                or (spent.movement_spent + frame.spaces_moved) >= budget.move_spaces
+            )
+            if frame.cancelled or actor.destroyed or voluntary_blocked:
+                return replace_top_frame(
+                    state,
+                    replace(frame, cancelled=True, stage=MoveStage.AFTER),
+                )
 
             target_pos = frame.path[frame.step_index]
             if not ctx.spatial.can_enter_space(state, frame.actor_id, target_pos):
                 return replace_top_frame(
-                    state, replace(frame, cancelled=True, stage="AFTER")
+                    state,
+                    replace(frame, cancelled=True, stage=MoveStage.AFTER),
                 )
 
             old_pos = actor.position
+            linked_ids = _resolve_linked_movers(state, frame, ctx)
             state = update_entity(
                 state, frame.actor_id, replace(actor, position=target_pos)
             )
+            for linked_id in linked_ids:
+                linked_ent = state.entities[linked_id]
+                state = update_entity(
+                    state,
+                    linked_id,
+                    replace(linked_ent, position=target_pos),
+                )
+
             events.append(
                 MoveStepEvent(
                     actor_id=frame.actor_id,
@@ -469,19 +632,17 @@ def _step_move_frame(
                 "to_pos": target_pos,
                 "step_index": frame.step_index,
                 "involuntary": frame.involuntary,
+                "linked_actor_ids": linked_ids,
             }
-            state = maybe_push_reaction_window(
+            return maybe_push_timing_window(
                 state,
                 TriggerTiming.ON_STEP_ENTER,
-                frame.actor_id,
                 step_payload,
                 ctx,
-            )
-            return maybe_push_triggers(
-                state, TriggerTiming.ON_STEP_ENTER, step_payload, ctx
+                triggering_actor_id=frame.actor_id,
             )
 
-        case "AFTER":
+        case MoveStage.AFTER:
             _, state = pop_frame(state)
             events.append(
                 MoveCompletedEvent(
@@ -500,12 +661,36 @@ def _step_move_frame(
                 "cancelled": frame.cancelled,
                 "involuntary": frame.involuntary,
             }
-            return maybe_push_triggers(
-                state, TriggerTiming.AFTER_MOVE, after_payload, ctx
+            return maybe_push_timing_window(
+                state,
+                TriggerTiming.AFTER_MOVE,
+                after_payload,
+                ctx,
+                triggering_actor_id=frame.actor_id,
             )
 
         case _:
             assert_never(frame.stage)
+
+
+def _maybe_end_combat(
+    state: CombatState, ctx: EngineContext, events: list[GameEvent]
+) -> tuple[CombatState, bool]:
+    if ctx.hooks.should_end_combat is None:
+        return state, False
+    end_reason = ctx.hooks.should_end_combat(state, ctx)
+    if end_reason is None:
+        return state, False
+    state = replace(
+        state,
+        phase=CombatPhase.ENDED,
+        active_turn=None,
+        paused_turns=(),
+        resolution_stack=(),
+        pending_prompt=None,
+    )
+    events.append(CombatEndedEvent(combat_id=state.combat_id, reason=end_reason))
+    return state, True
 
 
 def drain_stack(
@@ -515,12 +700,8 @@ def drain_stack(
         while state.resolution_stack:
             top = state.resolution_stack[-1]
             match top:
-                case TriggerQueueFrame():
-                    state, paused = _step_trigger_queue(state, top, ctx, events)
-                    if paused:
-                        return state
-                case ReactionWindowFrame():
-                    state, paused = _step_reaction_window(state, top, events)
+                case TimingWindowFrame():
+                    state, paused = _step_timing_window(state, top, ctx, events)
                     if paused:
                         return state
                 case ChoiceFrame():
@@ -534,30 +715,74 @@ def drain_stack(
                 case _:
                     assert_never(top)
 
-        if state.active_turn is not None:
-            if state.active_turn.phase == TurnPhase.START:
+        active_turn = state.active_turn
+        if active_turn is not None:
+            if active_turn.phase == TurnPhase.START:
+                if not active_turn.turn_start_dispatched:
+                    active_turn = replace(
+                        active_turn, turn_start_dispatched=True
+                    )
+                    state = replace(state, active_turn=active_turn)
+                    state = maybe_push_timing_window(
+                        state,
+                        TriggerTiming.ON_TURN_START,
+                        {"actor_ids": active_turn.actor_ids},
+                        ctx,
+                        triggering_actor_id=active_turn.actor_ids[0],
+                    )
+                    if state.resolution_stack:
+                        continue
                 state = replace(
                     state,
-                    active_turn=replace(
-                        state.active_turn, phase=TurnPhase.ACTIVE
-                    ),
+                    active_turn=replace(active_turn, phase=TurnPhase.ACTIVE),
                 )
-            elif state.active_turn.phase == TurnPhase.END:
+            elif active_turn.phase == TurnPhase.END:
+                if not active_turn.turn_end_dispatched:
+                    active_turn = replace(
+                        active_turn, turn_end_dispatched=True
+                    )
+                    state = replace(state, active_turn=active_turn)
+                    state = maybe_push_timing_window(
+                        state,
+                        TriggerTiming.ON_TURN_END,
+                        {"actor_ids": active_turn.actor_ids},
+                        ctx,
+                        triggering_actor_id=active_turn.actor_ids[0],
+                    )
+                    if state.resolution_stack:
+                        continue
+                was_paused_restore = bool(state.paused_turns)
                 state, end_events = finish_turn(state)
                 events.extend(end_events)
+                if (
+                    not was_paused_restore
+                    and not state.paused_turns
+                    and state.phase == CombatPhase.AWAITING_TURN
+                ):
+                    state, ended = _maybe_end_combat(state, ctx, events)
+                    if ended:
+                        return state
                 if state.phase == CombatPhase.ROUND_END:
-                    state = maybe_push_triggers(
+                    state = maybe_push_timing_window(
                         state,
                         TriggerTiming.ON_ROUND_END,
                         {"round_number": state.round_number},
                         ctx,
                     )
                     continue
+                if state.resolution_stack or (
+                    state.active_turn is not None
+                    and state.active_turn.phase != TurnPhase.ACTIVE
+                ):
+                    continue
 
         if state.phase == CombatPhase.ROUND_END:
+            state, ended = _maybe_end_combat(state, ctx, events)
+            if ended:
+                return state
             state, round_events = advance_to_next_round(state)
             events.extend(round_events)
-            state = maybe_push_triggers(
+            state = maybe_push_timing_window(
                 state,
                 TriggerTiming.ON_ROUND_START,
                 {"round_number": state.round_number},

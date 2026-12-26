@@ -1,10 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
-
 from backend.engine import (
     ActionGrant,
-    ActionId,
     ActiveEffect,
     CombatEntity,
     EntityId,
@@ -13,17 +10,17 @@ from backend.engine import (
     EntityStats,
     EntitySubtype,
     MountSlot,
+    ReactionGrant,
     SystemProfile,
     Tag,
     TeamId,
     WeaponProfile,
-    freeze_map,
 )
 
 
 def make_stats(
     *,
-    size: int | float = 1,
+    size: float = 1,
     hp_max: int = 10,
     armor: int = 0,
     evasion: int = 8,
@@ -65,7 +62,7 @@ def make_stats(
 
 
 def make_entity(
-    eid: EntityId,
+    entity_id: EntityId,
     *,
     name: str | None = None,
     team: TeamId | None = 1,
@@ -82,16 +79,19 @@ def make_entity(
     weapons: tuple[WeaponProfile, ...] = (),
     systems: tuple[SystemProfile, ...] = (),
     granted_actions: tuple[ActionGrant, ...] = (),
+    granted_reactions: tuple[ReactionGrant, ...] = (),
     active_effects: tuple[ActiveEffect, ...] = (),
-    reactions_used_this_turn: int = 0,
-    reaction_uses_since_last_turn: Mapping[ActionId, int] | None = None,
     owner_id: EntityId | None = None,
 ) -> CombatEntity:
     stats = base_stats if base_stats is not None else make_stats()
-    res = resources if resources is not None else EntityResources.from_stats(stats, core_power=1)
+    res = (
+        resources
+        if resources is not None
+        else EntityResources.from_stats(stats, core_power=1)
+    )
     return CombatEntity(
-        id=eid,
-        name=name if name is not None else eid,
+        id=entity_id,
+        name=name if name is not None else entity_id,
         team=team,
         base_stats=stats,
         resources=res,
@@ -106,8 +106,7 @@ def make_entity(
         weapons=weapons,
         systems=systems,
         granted_actions=granted_actions,
+        granted_reactions=granted_reactions,
         active_effects=active_effects,
-        reactions_used_this_turn=reactions_used_this_turn,
-        reaction_uses_since_last_turn=freeze_map(reaction_uses_since_last_turn),
         owner_id=owner_id,
     )

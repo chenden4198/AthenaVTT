@@ -13,6 +13,7 @@ from backend.engine.models import (
     EntityId,
     HookId,
     PromptOption,
+    ReactionGrant,
     StatModifier,
     TriggerEntry,
     TriggerTiming,
@@ -139,7 +140,7 @@ type BudgetModifierHook = Callable[
     [CombatState, EntityId, TurnBudget, EngineContext], TurnBudget
 ]
 type ActionFilterHook = Callable[
-    [CombatState, EntityId, ActionGrant, EngineContext], bool
+    [CombatState, EntityId, ActionGrant | ReactionGrant, EngineContext], bool
 ]
 type ChoiceCallback = Callable[
     [CombatState, PromptOption, Mapping[str, object], EngineContext],
@@ -148,6 +149,13 @@ type ChoiceCallback = Callable[
 type TurnSelectorHook = Callable[
     [CombatState, EngineContext], tuple[EntityId, ...] | None
 ]
+type TurnCoActorHook = Callable[
+    [CombatState, EntityId, EngineContext], tuple[EntityId, ...]
+]
+type LinkedMoverHook = Callable[
+    [CombatState, EntityId, EngineContext], tuple[EntityId, ...]
+]
+type CombatEndHook = Callable[[CombatState, EngineContext], str | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,6 +178,9 @@ class HookRegistry:
         self.action_filters: list[ActionFilterHook] = []
         self.choice_callbacks: dict[HookId, ChoiceCallback] = {}
         self.select_next_turn: TurnSelectorHook | None = None
+        self.resolve_turn_co_actors: list[TurnCoActorHook] = []
+        self.linked_mover_hooks: list[LinkedMoverHook] = []
+        self.should_end_combat: CombatEndHook | None = None
 
     def register_trigger(self, hook: TriggerHook) -> None:
         self._triggers[hook.hook_id] = hook
@@ -217,6 +228,12 @@ class HookRegistry:
         self, hook_id: HookId, callback: ChoiceCallback
     ) -> None:
         self.choice_callbacks[hook_id] = callback
+
+    def register_turn_co_actor_hook(self, hook: TurnCoActorHook) -> None:
+        self.resolve_turn_co_actors.append(hook)
+
+    def register_linked_mover_hook(self, hook: LinkedMoverHook) -> None:
+        self.linked_mover_hooks.append(hook)
 
 
 type WeaponHandler = Callable[
