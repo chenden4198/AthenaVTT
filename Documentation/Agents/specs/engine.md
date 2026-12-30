@@ -4,7 +4,7 @@ Authoritative, pure-Python Lancer tactical combat engine. Zero item-, frame-, ta
 
 ## 1. Design Principles
 - **Pure functional core:** `step(state: CombatState, intent: Intent, ctx: EngineContext) -> StepResult` never mutates input state or performs I/O.
-- **Immutable data (`frozendict`):** `@dataclass(frozen=True, slots=True)` + `tuple`, `frozenset`, and `frozendict` (pinned in [`pyproject.toml`](../../../pyproject.toml)). External Pydantic/JSON boundaries live in `backend/server/` and `backend/content/`.
+- **Immutable data (`frozendict`):** `@dataclass(frozen=True, slots=True)` + `tuple`, `frozenset`, and `frozendict` (pinned in [`pyproject.toml`](../../../pyproject.toml)). External Pydantic/JSON boundaries live in `backend/server/` and `backend/lcp_middleware/`.
 - **Combat Log is sole source of truth:** `CombatTimeline` is append-only; every `LogEntry` embeds its resulting `CombatState` snapshot. GM rewind appends a new `LogEntry` pointing back to a prior `seq` (true chronological history, O(1) rewind).
 - **Explicit DI:** All collaborators (`rng`, `spatial`, `actions`, `hooks`) pass explicitly via `EngineContext`.
 - **RAW Standard Lancer first:** Core implements official Section 3 rules; rules-bending DLC/homebrew hooks attach at defined lifecycle and derivation seams without hardcoding special cases.
@@ -84,4 +84,4 @@ Authoritative, pure-Python Lancer tactical combat engine. Zero item-, frame-, ta
 
 ### 3.8 Boundaries to Other Layers
 - **`SpatialQuery` (to `backend/grid/`):** Concrete hex-grid spatial query interface (`distance`, `is_adjacent`, `has_line_of_sight`, `cover_level`, `in_threat`, `can_enter_space`, `is_dangerous_terrain`). Phase 1 uses a permissive stub body so `backend/engine/` is fully testable standalone until `backend/grid/` is wired in.
-- **`backend/content/`:** Parses `.lcp` / pilot JSON into `CombatEntity` + `WeaponProfile` + `SystemProfile` and registers pack Python handlers/hooks into `ActionRegistry` / `WeaponRegistry` / `HookRegistry`.
+- **`backend/lcp_middleware/`:** Parses `.lcp` / pilot JSON into `CombatEntity` + `WeaponProfile` + `SystemProfile` and registers pack Python handlers/hooks into `ActionRegistry` / `WeaponRegistry` / `HookRegistry`.
